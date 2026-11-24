@@ -21,6 +21,8 @@ use crate::vmm_config::balloon::*;
 use crate::vmm_config::boot_source::{
     BootConfig, BootSource, BootSourceConfig, BootSourceConfigError,
 };
+#[cfg(feature = "cladefs")]
+use crate::vmm_config::cladefs::{CladefsBuilder, CladefsConfigError, CladefsDeviceConfig};
 use crate::vmm_config::drive::*;
 use crate::vmm_config::enclave::EnclaveConfig;
 use crate::vmm_config::entropy::*;
@@ -32,6 +34,7 @@ use crate::vmm_config::mmds::{MmdsConfig, MmdsConfigError};
 use crate::vmm_config::net::*;
 use crate::vmm_config::pmem::{PmemBuilder, PmemConfig, PmemConfigError};
 use crate::vmm_config::serial::SerialConfig;
+use crate::vmm_config::snapshot::{MemBackendConfig, MemoryBackendConfigError};
 use crate::vmm_config::vsock::*;
 use crate::vstate::memory;
 use crate::vstate::memory::{GuestRegionMmap, MemoryError};
@@ -67,8 +70,13 @@ pub enum ResourcesError {
     EntropyConfig(#[from] EntropyDeviceError),
     /// Pmem device error: {0}
     PmemConfig(#[from] PmemConfigError),
+    /// Extent-store device error: {0}
+    #[cfg(feature = "cladefs")]
+    CladefsConfig(#[from] CladefsConfigError),
     /// Memory hotplug config error: {0}
     MemoryHotplugConfig(#[from] MemoryHotplugConfigError),
+    /// Memory backend error: {0}
+    MemoryBackend(#[from] MemoryBackendConfigError),
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Eq, Debug)]
@@ -98,9 +106,15 @@ pub struct VmmConfig {
     pub entropy: Option<EntropyDeviceConfig>,
     #[serde(default, rename = "pmem")]
     pub pmem_devices: Vec<PmemConfig>,
+    #[cfg(feature = "cladefs")]
+    #[serde(default, rename = "cladefs", skip_serializing_if = "Vec::is_empty")]
+    pub cladefs_devices: Vec<CladefsDeviceConfig>,
     #[serde(skip)]
     pub serial_config: Option<SerialConfig>,
     pub memory_hotplug: Option<MemoryHotplugConfig>,
+    /// The handler a booted VM's memory is handed to, as a restored VM's is (`Uffd`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_backend: Option<MemBackendConfig>,
     /// Enclave configuration for Nitro Enclaves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enclave: Option<EnclaveConfig>,
@@ -126,8 +140,13 @@ pub struct VmResources {
     pub entropy: EntropyDeviceBuilder,
     /// The pmem device configs.
     pub pmem: PmemBuilder,
+    /// The extent-store device configs.
+    #[cfg(feature = "cladefs")]
+    pub cladefs: CladefsBuilder,
     /// The memory hotplug configuration.
     pub memory_hotplug: Option<MemoryHotplugConfig>,
+    /// The handler a booted VM's memory is handed to, as a restored VM's is (`Uffd`).
+    pub memory_backend: Option<MemBackendConfig>,
     /// The optional Mmds data store.
     // This is initialised on demand (if ever used), so that we don't allocate it unless it's
     // actually used.
@@ -236,9 +255,18 @@ impl VmResources {
             resources.build_pmem_device(pmem_config)?;
         }
 
+        #[cfg(feature = "cladefs")]
+        for extent_config in vmm_config.cladefs_devices.into_iter() {
+            resources.cladefs.insert(extent_config)?;
+        }
+
         if let Some(serial_cfg) = vmm_config.serial_config {
             resources.serial_out_path = serial_cfg.serial_out_path;
             resources.serial_rate_limiter_cfg = serial_cfg.rate_limiter;
+        }
+
+        if let Some(memory_backend) = vmm_config.memory_backend {
+            resources.set_memory_backend(memory_backend)?;
         }
 
         if let Some(memory_hotplug_config) = vmm_config.memory_hotplug {
@@ -419,6 +447,16 @@ impl VmResources {
         Ok(())
     }
 
+    /// Sets the handler a booted VM's memory is handed to: `Uffd` alone.
+    pub fn set_memory_backend(
+        &mut self,
+        config: MemBackendConfig,
+    ) -> Result<(), MemoryBackendConfigError> {
+        config.validate_for_boot()?;
+        self.memory_backend = Some(config);
+        Ok(())
+    }
+
     /// Setter for mmds config.
     pub fn set_mmds_config(
         &mut self,
@@ -492,6 +530,14 @@ impl VmResources {
         Ok(())
     }
 
+    /// Whether a vhost-user-blk device is configured, whose back-end must map guest memory.
+    pub fn vhost_user_device_used(&self) -> bool {
+        self.block
+            .devices
+            .iter()
+            .any(|b| b.lock().expect("Poisoned lock").is_vhost_user())
+    }
+
     /// Allocates the given guest memory regions.
     ///
     /// If vhost-user-blk devices are in use, allocates memfd-backed shared memory, otherwise
@@ -500,11 +546,7 @@ impl VmResources {
         &self,
         regions: &[(GuestAddress, usize)],
     ) -> Result<Vec<GuestRegionMmap>, MemoryError> {
-        let vhost_user_device_used = self
-            .block
-            .devices
-            .iter()
-            .any(|b| b.lock().expect("Poisoned lock").is_vhost_user());
+        let vhost_user_device_used = self.vhost_user_device_used();
 
         // Page faults are more expensive for shared memory mapping, including  memfd.
         // For this reason, we only back guest memory with a memfd
@@ -565,9 +607,12 @@ impl From<&VmResources> for VmmConfig {
             vsock: resources.vsock.config(),
             entropy: resources.entropy.config(),
             pmem_devices: resources.pmem.configs.clone(),
+            #[cfg(feature = "cladefs")]
+            cladefs_devices: resources.cladefs.configs.clone(),
             // serial_config is marked serde(skip) so that it doesnt end up in snapshots.
             serial_config: None,
             memory_hotplug: resources.memory_hotplug.clone(),
+            memory_backend: resources.memory_backend.clone(),
             enclave: resources.enclave.clone(),
         }
     }
@@ -683,10 +728,13 @@ mod tests {
             mmds_size_limit: HTTP_MAX_PAYLOAD_SIZE,
             entropy: Default::default(),
             pmem: Default::default(),
+            #[cfg(feature = "cladefs")]
+            cladefs: Default::default(),
             pci_enabled: false,
             serial_out_path: None,
             serial_rate_limiter_cfg: None,
             memory_hotplug: Default::default(),
+            memory_backend: None,
             enclave: None,
         }
     }

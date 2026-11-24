@@ -26,10 +26,12 @@ use crate::cpu_config::x86_64::cpuid::CpuidTrait;
 #[cfg(target_arch = "x86_64")]
 use crate::cpu_config::x86_64::cpuid::common::get_vendor_id_from_host;
 use crate::device_manager::{DevicePersistError, DevicesState};
+use crate::devices::virtio::pmem::device::{BackendPmem, PmemError};
 // Re-exported so external crates inspecting a `MicrovmState` snapshot can match on the
 // serialised virtio transport variant.
 pub use crate::device_manager::VirtioDevicesState;
 use crate::logger::{info, warn};
+use crate::memory_backend::{self, MemoryBackend};
 use crate::resources::VmResources;
 use crate::seccomp::BpfThreadMap;
 use crate::snapshot::Snapshot;
@@ -39,8 +41,9 @@ use crate::vmm_config::instance_info::InstanceInfo;
 use crate::vmm_config::machine_config::{HugePageConfig, MachineConfigError, MachineConfigUpdate};
 use crate::vmm_config::snapshot::{CreateSnapshotParams, LoadSnapshotParams, MemBackendType};
 use crate::vstate::kvm::KvmState;
+use crate::vstate::memory::GuestMemoryExtension;
 use crate::vstate::memory::{
-    self, GuestMemoryState, GuestRegionMmap, GuestRegionType, MemoryError,
+    self, GuestAddress, GuestMemoryState, GuestRegionMmap, GuestRegionType, MemoryError,
 };
 use crate::vstate::vcpu::{VcpuSendEventError, VcpuState};
 use crate::vstate::vm::{VmError, VmState};
@@ -125,6 +128,11 @@ pub struct GuestRegionUffdMapping {
     /// to be removed in 2.0.
     #[deprecated]
     pub page_size_kib: usize,
+    /// For the memory of a pmem device the backend serves (`size_mib`), the device's ID; none for
+    /// guest memory. Its `offset` follows guest memory's, as if the backend held each device's
+    /// contents after it, in the order given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pmem_id: Option<String>,
 }
 
 /// Errors related to saving and restoring Microvm state.
@@ -160,17 +168,75 @@ pub enum CreateSnapshotError {
     SerializeMicrovmState(#[from] crate::snapshot::SnapshotError),
     /// Cannot perform {0} on the snapshot backing file: {1}
     SnapshotBackingFile(&'static str, io::Error),
+    /// A snapshot's guest memory requires `mem_file_path` (always for `Diff` snapshots), or a `Mappings` memory backend for `Full` snapshots
+    MemoryTarget,
+    /// The memory backend failed to persist guest memory: {0}
+    MemoryBackend(#[from] crate::memory_backend::MemoryBackendError),
 }
 
 /// Snapshot version
-pub const SNAPSHOT_VERSION: Version = Version::new(12, 0, 0);
+pub const SNAPSHOT_VERSION: Version = Version::new(13, 0, 0);
+
+/// What making a snapshot gave besides its files.
+#[derive(Debug, Default)]
+pub struct SnapshotOutcome {
+    /// The `Mappings` memory backend's result, which persisted guest memory itself.
+    pub memory_backend: Option<serde_json::Value>,
+}
 
 /// Creates a Microvm snapshot.
+#[cfg(not(feature = "cladefs"))]
 pub fn create_snapshot(
     vmm: &mut Vmm,
     vm_info: &VmInfo,
     params: &CreateSnapshotParams,
-) -> Result<(), CreateSnapshotError> {
+) -> Result<SnapshotOutcome, CreateSnapshotError> {
+    write_snapshot(vmm, vm_info, params)
+}
+
+/// Creates a Microvm snapshot.
+#[cfg(feature = "cladefs")]
+pub fn create_snapshot(
+    vmm: &mut Vmm,
+    vm_info: &VmInfo,
+    params: &CreateSnapshotParams,
+) -> Result<SnapshotOutcome, CreateSnapshotError> {
+    // cladefs: the extent-store devices' stores first: a version of each one's cell (or migration
+    // mappings without a version when `for_migration` is set), which the snapshot failing after
+    // drops, as no snapshot file names it then (TASK-575).
+    let taken = vmm
+        .take_extent_snapshots(params.for_migration)
+        .map_err(CreateSnapshotError::MicrovmState)?;
+    let written = write_snapshot(vmm, vm_info, params);
+    if written.is_err() {
+        vmm.drop_extent_snapshots(&taken);
+    }
+    written
+}
+
+/// Writes a Microvm snapshot: its state, then its memory: to `mem_file_path` if given (`Full` or
+/// `Diff`), or through the `Mappings` memory backend when `mem_file_path` is omitted (`Full`).
+fn write_snapshot(
+    vmm: &mut Vmm,
+    vm_info: &VmInfo,
+    params: &CreateSnapshotParams,
+) -> Result<SnapshotOutcome, CreateSnapshotError> {
+    let kvm_vm = vmm.vm.as_kvm().ok_or_else(|| {
+        CreateSnapshotError::MicrovmState(MicrovmStateError::NotAllowed(
+            "snapshot requires KVM".into(),
+        ))
+    })?;
+    let backend = kvm_vm.memory_backend().cloned();
+    // `mem_file_path` writes memory (Full or Diff) to a file even on a Mappings VM (e.g. Diff
+    // snapshots for live migration); omitting `mem_file_path` asks the Mappings backend to persist
+    // (Full snapshots only).
+    if params.mem_file_path.is_none()
+        && (backend.is_none()
+            || params.snapshot_type == crate::vmm_config::snapshot::SnapshotType::Diff)
+    {
+        return Err(CreateSnapshotError::MemoryTarget);
+    }
+
     let microvm_state = vmm
         .save_state(vm_info)
         .map_err(CreateSnapshotError::MicrovmState)?;
@@ -181,16 +247,23 @@ pub fn create_snapshot(
         params.sync_snapshot_files,
     )?;
 
-    let kvm_vm = vmm.vm.as_kvm().ok_or_else(|| {
-        CreateSnapshotError::MicrovmState(MicrovmStateError::NotAllowed(
-            "snapshot requires KVM".into(),
-        ))
-    })?;
-    kvm_vm.snapshot_memory_to_file(
-        &params.mem_file_path,
-        params.snapshot_type,
-        params.sync_snapshot_files,
-    )?;
+    let kvm_vm = vmm.vm.as_kvm().expect("checked above");
+    let mut outcome = SnapshotOutcome::default();
+    if let Some(mem_file_path) = &params.mem_file_path {
+        kvm_vm.snapshot_memory_to_file(
+            mem_file_path,
+            params.snapshot_type,
+            params.sync_snapshot_files,
+        )?;
+    } else if let Some(backend) = backend {
+        // Device state saved, the vCPUs paused: the handler persists memory as it now is.
+        outcome.memory_backend = Some(backend.persist()?);
+        kvm_vm.protect_unplugged_slots()?;
+        if params.snapshot_type == crate::vmm_config::snapshot::SnapshotType::Full {
+            kvm_vm.reset_dirty_bitmap();
+            kvm_vm.guest_memory().reset_dirty();
+        }
+    }
 
     // We need to mark queues as dirty again for all activated devices. The reason we
     // do it here is that we don't mark pages as dirty during runtime
@@ -198,7 +271,7 @@ pub fn create_snapshot(
     vmm.device_manager
         .mark_virtio_queue_memory_dirty(kvm_vm.guest_memory());
 
-    Ok(())
+    Ok(outcome)
 }
 
 fn snapshot_state_to_file(
@@ -371,6 +444,12 @@ pub enum RestoreFromSnapshotGuestMemoryError {
     File(#[from] GuestMemoryFromFileError),
     /// Error creating guest memory from uffd: {0}
     Uffd(#[from] GuestMemoryFromUffdError),
+    /// Error making the memory of a pmem device the memory backend serves: {0}
+    BackendPmem(PmemError),
+    /// A snapshot with pmem devices the memory backend serves (size_mib) loads with a Uffd or Mappings memory backend alone
+    BackendPmemNeedsUffd,
+    /// Error serving guest memory through a Mappings memory backend: {0}
+    Mappings(#[from] MappingsMemoryError),
 }
 
 /// Loads a Microvm snapshot producing a 'paused' Microvm.
@@ -424,6 +503,34 @@ pub fn restore_from_snapshot(
             .clone_from(&vsock_override.uds_path);
     }
 
+    // cladefs: the stores the extent-store devices open, each forked from the snapshot's version of
+    // its cell if it doesn't exist.
+    #[cfg(feature = "cladefs")]
+    for entry in &params.cladefs_overrides {
+        let extent_devices = match &mut microvm_state.device_states.virtio_state {
+            VirtioDevicesState::Pci(pci_state) => Some(&mut pci_state.extent_devices),
+            VirtioDevicesState::Mmio(_) => None,
+        };
+        extent_devices
+            .and_then(|devices| {
+                devices
+                    .iter_mut()
+                    .map(|device| &mut device.device_state)
+                    .find(|state| state.device.config.id == entry.id)
+            })
+            .map(|state| {
+                if let Some(path) = &entry.path_on_host {
+                    state.device.config.path_on_host.clone_from(path);
+                }
+                if let Some(socket) = &entry.cladefsd_socket {
+                    state.device.config.cladefsd_socket.clone_from(socket);
+                }
+                // cladefs board 14663: never in the snapshot, the restore's own.
+                state.device.config.stream.clone_from(&entry.stream);
+            })
+            .ok_or_else(|| SnapshotStateFromFileError::UnknownCladefsDevice(entry.id.clone()))?;
+    }
+
     let track_dirty_pages = params.track_dirty_pages;
 
     let vcpu_count = microvm_state
@@ -451,6 +558,20 @@ pub fn restore_from_snapshot(
 
     let mem_backend_path = &params.mem_backend.backend_path;
     let mem_state = &microvm_state.vm_state.memory;
+    let backend_pmem = backend_pmem(&microvm_state.device_states)
+        .map_err(RestoreFromSnapshotGuestMemoryError::BackendPmem)?;
+    if !backend_pmem.is_empty()
+        && !matches!(
+            params.mem_backend.backend_type,
+            MemBackendType::Uffd | MemBackendType::Mappings
+        )
+    {
+        return Err(RestoreFromSnapshotGuestMemoryError::BackendPmemNeedsUffd.into());
+    }
+    let pmem: Vec<_> = (backend_pmem.iter())
+        .map(|(id, memory)| (id.as_str(), memory))
+        .collect();
+    let mut memory_backend = None;
 
     let (guest_memory, uffd) = match params.mem_backend.backend_type {
         MemBackendType::File => {
@@ -471,25 +592,68 @@ pub fn restore_from_snapshot(
                 None,
             )
         }
-        MemBackendType::Uffd => guest_memory_from_uffd(
-            mem_backend_path,
-            mem_state,
-            track_dirty_pages,
-            vm_resources.machine_config.huge_pages,
-        )
-        .map_err(RestoreFromSnapshotGuestMemoryError::Uffd)?,
+        MemBackendType::Uffd => {
+            let (guest_memory, uffd) = guest_memory_from_uffd(
+                mem_backend_path,
+                mem_state.regions(),
+                &pmem,
+                track_dirty_pages,
+                vm_resources.machine_config.huge_pages,
+            )
+            .map_err(RestoreFromSnapshotGuestMemoryError::Uffd)?;
+            (guest_memory, Some(uffd))
+        }
+        MemBackendType::Mappings => {
+            let (guest_memory, backend) = guest_memory_from_mappings(
+                mem_backend_path,
+                mem_state.regions(),
+                &pmem,
+                track_dirty_pages,
+                vm_resources.machine_config.huge_pages,
+                seccomp_filters,
+            )
+            .map_err(RestoreFromSnapshotGuestMemoryError::Mappings)?;
+            memory_backend = Some(backend);
+            (guest_memory, None)
+        }
     };
+    drop(pmem);
+    vm_resources.pmem.backend.extend(backend_pmem);
     builder::build_microvm_from_snapshot(
         instance_info,
         event_manager,
         microvm_state,
         guest_memory,
         uffd,
+        memory_backend,
         seccomp_filters,
         vm_resources,
         params.clock_realtime,
     )
     .map_err(RestoreFromSnapshotError::Build)
+}
+
+/// The memory of the restored pmem devices the memory backend serves (`size_mib`), by ID, placed
+/// where `devices` had them.
+fn backend_pmem(devices: &DevicesState) -> Result<Vec<(String, BackendPmem)>, PmemError> {
+    let pmem_states: Vec<_> = match &devices.virtio_state {
+        VirtioDevicesState::Mmio(state) => (state.pmem_devices.iter())
+            .map(|device| &device.device_state)
+            .collect(),
+        VirtioDevicesState::Pci(state) => (state.pmem_devices.iter())
+            .map(|device| &device.device_state)
+            .collect(),
+    };
+    pmem_states
+        .into_iter()
+        .filter(|state| state.config.backend_served())
+        .map(|state| {
+            Ok((
+                state.config.id.clone(),
+                BackendPmem::restore(state.config_space)?,
+            ))
+        })
+        .collect()
 }
 
 /// Error type for [`snapshot_state_from_file`]
@@ -503,6 +667,9 @@ pub enum SnapshotStateFromFileError {
     UnknownNetworkDevice,
     /// Unknown Vsock Device.
     UnknownVsockDevice,
+    /// cladefs: unknown extent-store device {0}.
+    #[cfg(feature = "cladefs")]
+    UnknownCladefsDevice(String),
 }
 
 fn snapshot_state_from_file(
@@ -552,14 +719,21 @@ pub enum GuestMemoryFromUffdError {
     Send(#[from] vmm_sys_util::errno::Error),
 }
 
-fn guest_memory_from_uffd(
+/// Guest memory of `regions`, anonymous, registered with a new userfaultfd for missing pages, and
+/// handed with it to the handler listening at `mem_uds_path`, which fills each page as it is
+/// first touched: a restored VM's memory, from its snapshot's, and a booted VM's
+/// (`PUT /memory-backend`), from nothing. The memory of the pmem devices it serves, `pmem` by ID,
+/// is registered and handed over with it, after it.
+pub(crate) fn guest_memory_from_uffd(
     mem_uds_path: &Path,
-    mem_state: &GuestMemoryState,
+    regions: impl Iterator<Item = (GuestAddress, usize)>,
+    pmem: &[(&str, &BackendPmem)],
     track_dirty_pages: bool,
     huge_pages: HugePageConfig,
-) -> Result<(Vec<GuestRegionMmap>, Option<Uffd>), GuestMemoryFromUffdError> {
-    let (guest_memory, backend_mappings) =
-        create_guest_memory(mem_state, track_dirty_pages, huge_pages)?;
+) -> Result<(Vec<GuestRegionMmap>, Uffd), GuestMemoryFromUffdError> {
+    let (guest_memory, mut backend_mappings) =
+        create_guest_memory(regions, track_dirty_pages, huge_pages)?;
+    backend_mappings.extend(describe_pmem(&backend_mappings, pmem));
 
     let mut uffd_builder = UffdBuilder::new();
 
@@ -580,18 +754,105 @@ fn guest_memory_from_uffd(
         uffd.register(mem_region.as_ptr().cast(), mem_region.size() as _)
             .map_err(GuestMemoryFromUffdError::Register)?;
     }
+    for (_, memory) in pmem {
+        uffd.register(
+            memory.mmap.mmap_ptr as *mut _,
+            u64_to_usize(memory.mmap.mmap_len),
+        )
+        .map_err(GuestMemoryFromUffdError::Register)?;
+    }
 
     send_uffd_handshake(mem_uds_path, &backend_mappings, &uffd)?;
 
-    Ok((guest_memory, Some(uffd)))
+    Ok((guest_memory, uffd))
+}
+
+/// Errors of guest memory a `Mappings` memory backend serves.
+#[derive(Debug, thiserror::Error, displaydoc::Display)]
+pub enum MappingsMemoryError {
+    /// Failed to reserve guest memory: {0}
+    Reserve(#[from] MemoryError),
+    /// Guest memory of huge pages can't be made of a Mappings memory backend's 4 KiB mappings
+    HugePages,
+    /// No seccomp filter for the VMM thread, which the memory backend's thread runs under
+    NoSeccompFilter,
+    /// {0}
+    Backend(#[from] crate::memory_backend::MemoryBackendError),
+}
+
+/// Guest memory of `regions`, reserved anonymous, and the memory of the pmem devices it serves,
+/// `pmem` by ID, made of the mappings the `Mappings` handler listening at `mem_uds_path` lists,
+/// which serves their faults: a restored VM's memory and a booted VM's.
+pub(crate) fn guest_memory_from_mappings(
+    mem_uds_path: &Path,
+    regions: impl Iterator<Item = (GuestAddress, usize)>,
+    pmem: &[(&str, &BackendPmem)],
+    track_dirty_pages: bool,
+    huge_pages: HugePageConfig,
+    seccomp_filters: &BpfThreadMap,
+) -> Result<(Vec<GuestRegionMmap>, Arc<MemoryBackend>), MappingsMemoryError> {
+    let filter = seccomp_filters
+        .get("vmm")
+        .ok_or(MappingsMemoryError::NoSeccompFilter)?
+        .clone();
+    if huge_pages != HugePageConfig::None {
+        return Err(MappingsMemoryError::HugePages);
+    }
+    let (guest_memory, mappings) = create_guest_memory(regions, track_dirty_pages, huge_pages)?;
+    let pmem_mappings = describe_pmem(&mappings, pmem);
+    let mut holds: Vec<Arc<dyn std::fmt::Debug + Send + Sync>> = Vec::new();
+    for region in &guest_memory {
+        holds.push(Arc::new(region.mapping()));
+    }
+    holds.extend(
+        pmem.iter()
+            .map(|(_, memory)| Arc::clone(&memory.mmap) as Arc<dyn std::fmt::Debug + Send + Sync>),
+    );
+    let described = (mappings.into_iter().chain(pmem_mappings).zip(holds))
+        .map(|(mapping, memory)| {
+            let region = memory_backend::Region {
+                host_addr: mapping.base_host_virt_addr,
+                size: mapping.size as u64,
+                guest_memory: mapping.pmem_id.is_none(),
+                memory,
+            };
+            (region, mapping)
+        })
+        .collect();
+    let backend = MemoryBackend::start(mem_uds_path, described, filter)?;
+    Ok((guest_memory, backend))
+}
+
+/// The handshake's descriptions of the memory of the pmem devices a backend serves, `pmem` by ID,
+/// after guest memory's, `guest_memory`.
+fn describe_pmem(
+    guest_memory: &[GuestRegionUffdMapping],
+    pmem: &[(&str, &BackendPmem)],
+) -> Vec<GuestRegionUffdMapping> {
+    let mut offset: u64 = guest_memory.iter().map(|m| m.size as u64).sum();
+    (pmem.iter())
+        .map(|(id, memory)| {
+            #[allow(deprecated)]
+            let mapping = GuestRegionUffdMapping {
+                base_host_virt_addr: memory.mmap.mmap_ptr,
+                size: u64_to_usize(memory.mmap.mmap_len),
+                offset,
+                page_size: HugePageConfig::None.page_size(),
+                page_size_kib: HugePageConfig::None.page_size(),
+                pmem_id: Some((*id).to_string()),
+            };
+            offset += memory.mmap.mmap_len;
+            mapping
+        })
+        .collect()
 }
 
 fn create_guest_memory(
-    mem_state: &GuestMemoryState,
+    regions: impl Iterator<Item = (GuestAddress, usize)>,
     track_dirty_pages: bool,
     huge_pages: HugePageConfig,
-) -> Result<(Vec<GuestRegionMmap>, Vec<GuestRegionUffdMapping>), GuestMemoryFromUffdError> {
-    let guest_memory = memory::anonymous(mem_state.regions(), track_dirty_pages, huge_pages)?;
+) -> Result<(Vec<GuestRegionMmap>, Vec<GuestRegionUffdMapping>), MemoryError> {
+    let guest_memory = memory::anonymous(regions, track_dirty_pages, huge_pages)?;
     let mut backend_mappings = Vec::with_capacity(guest_memory.len());
     let mut offset = 0;
     for mem_region in guest_memory.iter() {
@@ -602,6 +863,7 @@ fn create_guest_memory(
             offset,
             page_size: huge_pages.page_size(),
             page_size_kib: huge_pages.page_size(),
+            pmem_id: None,
         });
         offset += mem_region.size() as u64;
     }
@@ -803,7 +1065,7 @@ mod tests {
         };
 
         let (_, uffd_regions) =
-            create_guest_memory(&mem_state, false, HugePageConfig::None).unwrap();
+            create_guest_memory(mem_state.regions(), false, HugePageConfig::None).unwrap();
 
         assert_eq!(uffd_regions.len(), 1);
         assert_eq!(uffd_regions[0].size, 0x20000);
@@ -821,6 +1083,7 @@ mod tests {
                 offset: 0,
                 page_size: HugePageConfig::None.page_size(),
                 page_size_kib: HugePageConfig::None.page_size(),
+                pmem_id: None,
             },
             GuestRegionUffdMapping {
                 base_host_virt_addr: 0x100000,
@@ -828,6 +1091,7 @@ mod tests {
                 offset: 0,
                 page_size: HugePageConfig::Hugetlbfs2M.page_size(),
                 page_size_kib: HugePageConfig::Hugetlbfs2M.page_size(),
+                pmem_id: None,
             },
         ];
 

@@ -91,6 +91,18 @@
                 "comment": "Needed for vsock"
             },
             {
+                "syscall": "bind",
+                "comment": "cladefs board 14663: an extent device's stream listener, bound as a device is made or its cell reopened"
+            },
+            {
+                "syscall": "listen",
+                "comment": "cladefs board 14663: an extent device's stream listener, bound as a device is made or its cell reopened"
+            },
+            {
+                "syscall": "unlinkat",
+                "comment": "cladefs board 14663: an extent device's stream listener, bound as a device is made or its cell reopened, a stale socket removed"
+            },
+            {
                 "syscall": "fstat",
                 "comment": "Used for drive patching & rescanning, for reading the local timezone from /etc/localtime"
             },
@@ -367,6 +379,46 @@
             },
             {
                 "syscall": "mmap",
+                "comment": "Used by the Mappings memory backend to stage a handler's file range before atomic mremap into guest memory",
+                "args": [
+                    {
+                        "index": 3,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 16386,
+                        "comment": "libc::MAP_PRIVATE | libc::MAP_NORESERVE"
+                    },
+                    {
+                        "index": 2,
+                        "type": "dword",
+                        "op": {"masked_eq": 4},
+                        "val": 0,
+                        "comment": "Ensure PROT_EXEC is not set"
+                    }
+                ]
+            },
+            {
+                "syscall": "mmap",
+                "comment": "Used by the Mappings memory backend to map a handler's file range over guest memory, inaccessible until registered with the userfaultfd",
+                "args": [
+                    {
+                        "index": 3,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 16402,
+                        "comment": "libc::MAP_PRIVATE | libc::MAP_FIXED | libc::MAP_NORESERVE"
+                    },
+                    {
+                        "index": 2,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 0,
+                        "comment": "libc::PROT_NONE"
+                    }
+                ]
+            },
+            {
+                "syscall": "mmap",
                 "comment": "Used by pmem device to overlay file mapping on anonymous region",
                 "args": [
                     {
@@ -562,6 +614,32 @@
                         "op": "eq",
                         "val": 4727,
                         "comment": "BLKDISCARD"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "comment": "Used by the Mappings memory backend to register a handler's mapping with the userfaultfd",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 3223366144,
+                        "comment": "UFFDIO_REGISTER"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "comment": "Used by the Mappings memory backend to write-protect a window's Entry::Zeros mapping (cladefs board 14870)",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 3222841862,
+                        "comment": "UFFDIO_WRITEPROTECT"
                     }
                 ]
             },

@@ -28,6 +28,10 @@ use crate::vmm_config::balloon::{
     BalloonUpdateStatsConfig,
 };
 use crate::vmm_config::boot_source::{BootSourceConfig, BootSourceConfigError};
+#[cfg(feature = "cladefs")]
+use crate::vmm_config::cladefs::{
+    CladefsConfigError, CladefsDeviceConfig, CladefsDeviceUpdateConfig,
+};
 use crate::vmm_config::drive::{BlockDeviceConfig, BlockDeviceUpdateConfig, DriveError};
 use crate::vmm_config::enclave::{EnclaveConfig, EnclaveConfigError};
 use crate::vmm_config::entropy::{EntropyDeviceConfig, EntropyDeviceError};
@@ -43,7 +47,10 @@ use crate::vmm_config::net::{
 };
 use crate::vmm_config::pmem::{PmemConfig, PmemConfigError, PmemDeviceUpdateConfig};
 use crate::vmm_config::serial::SerialConfig;
-use crate::vmm_config::snapshot::{CreateSnapshotParams, LoadSnapshotParams, SnapshotType};
+use crate::vmm_config::snapshot::{
+    CreateSnapshotParams, LoadSnapshotParams, MemBackendConfig, MemoryBackendConfigError,
+    SnapshotType,
+};
 use crate::vmm_config::vsock::{VsockConfigError, VsockDeviceConfig};
 use crate::vmm_config::{self, RateLimiterUpdate};
 
@@ -88,6 +95,14 @@ pub enum VmmAction {
     InsertPmemDevice(PmemConfig),
     /// Update an existing pmem device's rate limiter.
     UpdatePmemDevice(PmemDeviceUpdateConfig),
+    /// Add cladefs's extent-store device, or replace the one with its ID. This action can only be
+    /// called before the microVM has booted.
+    #[cfg(feature = "cladefs")]
+    InsertCladefsDevice(CladefsDeviceConfig),
+    /// Update an extent-store device's cell state (`Released` or `Open`) while the microVM is
+    /// paused. This action can only be called after the microVM has booted.
+    #[cfg(feature = "cladefs")]
+    UpdateCladefsDevice(CladefsDeviceUpdateConfig),
     /// Add a new network interface config or update one that already exists using the
     /// `NetworkInterfaceConfig` as input. This action can only be called before the microVM has
     /// booted.
@@ -124,6 +139,9 @@ pub enum VmmAction {
     /// Set the memory hotplug device using `MemoryHotplugConfig` as input. This action can only be
     /// called before the microVM has booted.
     SetMemoryHotplugDevice(MemoryHotplugConfig),
+    /// Set the handler a booted VM's memory is handed to, as a restored VM's is (`Uffd`). This
+    /// action can only be called before the microVM has booted.
+    SetMemoryBackend(MemBackendConfig),
     /// Updates the memory hotplug device using `MemoryHotplugConfigUpdate` as input. This action
     /// can only be called after the microVM has booted.
     UpdateMemoryHotplugSize(MemoryHotplugSizeUpdate),
@@ -178,10 +196,15 @@ pub enum VmmActionError {
     EntropyConfig(#[from] EntropyDeviceError),
     /// Pmem config error: {0}
     PmemConfig(#[from] PmemConfigError),
+    /// Extent-store device config error: {0}
+    #[cfg(feature = "cladefs")]
+    CladefsConfig(#[from] CladefsConfigError),
     /// Memory hotplug config error: {0}
     MemoryHotplugConfig(#[from] MemoryHotplugConfigError),
     /// Memory hotplug update error: {0}
     MemoryHotplugUpdate(VmmError),
+    /// Memory backend config error: {0}
+    MemoryBackendConfig(#[from] MemoryBackendConfigError),
     /// Internal VMM error: {0}
     InternalVmm(#[from] VmmError),
     /// Load snapshot error: {0}
@@ -255,6 +278,9 @@ pub enum VmmData {
     VirtioMemStatus(VirtioMemStatus),
     /// The status of the virtio-balloon hinting run
     HintingStatus(HintingStatus),
+    /// What the `Mappings` memory backend answered `/snapshot/create`, having persisted guest
+    /// memory itself.
+    MemoryBackendPersisted(serde_json::Value),
 }
 
 fn mmds_patch_data(
@@ -483,6 +509,8 @@ impl<'a> PrebootApiController<'a> {
             GetVmmVersion => Ok(VmmData::VmmVersion(self.instance_info.vmm_version.clone())),
             InsertBlockDevice(config) => self.insert_block_device(config),
             InsertPmemDevice(config) => self.insert_pmem_device(config),
+            #[cfg(feature = "cladefs")]
+            InsertCladefsDevice(config) => self.insert_cladefs_device(config),
             InsertNetworkDevice(config) => self.insert_net_device(config),
             LoadSnapshot(config) => self
                 .load_snapshot(&config)
@@ -518,6 +546,7 @@ impl<'a> PrebootApiController<'a> {
                 )),
             SetEntropyDevice(config) => self.set_entropy_device(config),
             SetMemoryHotplugDevice(config) => self.set_memory_hotplug_device(config),
+            SetMemoryBackend(config) => self.set_memory_backend(config),
             // Operations not allowed pre-boot.
             CreateSnapshot(_)
             | FlushMetrics
@@ -537,6 +566,8 @@ impl<'a> PrebootApiController<'a> {
             | HotUnplugDevice(_) => Err(VmmActionError::OperationNotSupportedPreBoot),
             #[cfg(target_arch = "x86_64")]
             SendCtrlAltDel => Err(VmmActionError::OperationNotSupportedPreBoot),
+            #[cfg(feature = "cladefs")]
+            UpdateCladefsDevice(_) => Err(VmmActionError::OperationNotSupportedPreBoot),
         }
     }
 
@@ -565,6 +596,19 @@ impl<'a> PrebootApiController<'a> {
             .build_net_device(cfg)
             .map(|()| VmmData::Empty)
             .map_err(VmmActionError::NetworkConfig)
+    }
+
+    #[cfg(feature = "cladefs")]
+    fn insert_cladefs_device(
+        &mut self,
+        cfg: CladefsDeviceConfig,
+    ) -> Result<VmmData, VmmActionError> {
+        self.boot_path = true;
+        self.vm_resources
+            .cladefs
+            .insert(cfg)
+            .map(|()| VmmData::Empty)
+            .map_err(VmmActionError::CladefsConfig)
     }
 
     fn insert_pmem_device(&mut self, cfg: PmemConfig) -> Result<VmmData, VmmActionError> {
@@ -638,6 +682,12 @@ impl<'a> PrebootApiController<'a> {
     ) -> Result<VmmData, VmmActionError> {
         self.boot_path = true;
         self.vm_resources.set_memory_hotplug_config(cfg)?;
+        Ok(VmmData::Empty)
+    }
+
+    fn set_memory_backend(&mut self, cfg: MemBackendConfig) -> Result<VmmData, VmmActionError> {
+        self.boot_path = true;
+        self.vm_resources.set_memory_backend(cfg)?;
         Ok(VmmData::Empty)
     }
 
@@ -888,6 +938,14 @@ impl RuntimeApiController {
             }
             UpdateNetworkInterface(netif_update) => self.update_net_rate_limiters(netif_update),
             UpdatePmemDevice(new_cfg) => self.update_pmem_device(new_cfg),
+            #[cfg(feature = "cladefs")]
+            UpdateCladefsDevice(cfg) => self
+                .vmm
+                .lock()
+                .expect("Poisoned lock")
+                .update_cladefs_device(&cfg.id, cfg.state)
+                .map(|()| VmmData::Empty)
+                .map_err(VmmActionError::InternalVmm),
             UpdateMemoryHotplugSize(cfg) => self
                 .vmm
                 .lock()
@@ -908,8 +966,11 @@ impl RuntimeApiController {
             | SetMmdsConfiguration(_)
             | SetEntropyDevice(_)
             | SetMemoryHotplugDevice(_)
+            | SetMemoryBackend(_)
             | StartMicroVm
             | UpdateMachineConfiguration(_) => Err(VmmActionError::OperationNotSupportedPostBoot),
+            #[cfg(feature = "cladefs")]
+            InsertCladefsDevice(_) => Err(VmmActionError::OperationNotSupportedPostBoot),
         }
     }
 
@@ -981,7 +1042,7 @@ impl RuntimeApiController {
         let vm_info = VmInfo::from(&*locked_vmm);
         let create_start_us = get_time_us(ClockType::Monotonic);
 
-        create_snapshot(&mut locked_vmm, &vm_info, create_params)?;
+        let outcome = create_snapshot(&mut locked_vmm, &vm_info, create_params)?;
 
         match create_params.snapshot_type {
             SnapshotType::Full => {
@@ -1005,7 +1066,10 @@ impl RuntimeApiController {
                 );
             }
         }
-        Ok(VmmData::Empty)
+        match outcome.memory_backend {
+            Some(result) => Ok(VmmData::MemoryBackendPersisted(result)),
+            None => Ok(VmmData::Empty),
+        }
     }
 
     /// Updates block device properties:
@@ -1309,8 +1373,10 @@ mod tests {
             CreateSnapshotParams {
                 snapshot_type: SnapshotType::Full,
                 snapshot_path: PathBuf::new(),
-                mem_file_path: PathBuf::new(),
+                mem_file_path: Some(PathBuf::new()),
                 sync_snapshot_files: true,
+                #[cfg(feature = "cladefs")]
+                for_migration: false,
             },
         )));
         #[cfg(target_arch = "x86_64")]
@@ -1347,6 +1413,21 @@ mod tests {
             );
         }
 
+        #[cfg(feature = "cladefs")]
+        check_unsupported(runtime_request(VmmAction::InsertCladefsDevice(
+            crate::vmm_config::cladefs::CladefsDeviceConfig {
+                id: String::new(),
+                tag: String::new(),
+                path_on_host: String::new(),
+                capacity: 0,
+                dax_window_size: None,
+                dax_private_max_bytes: None,
+                cladefsd_socket: String::new(),
+                cache_type: crate::vmm_config::cladefs::CacheType::Writeback,
+                stream: None,
+                disk: false,
+            },
+        )));
         check_unsupported(runtime_request(VmmAction::ConfigureBootSource(
             BootSourceConfig::default(),
         )));
@@ -1405,6 +1486,8 @@ mod tests {
                 resume_vm: false,
                 network_overrides: vec![],
                 vsock_override: None,
+                #[cfg(feature = "cladefs")]
+                cladefs_overrides: vec![],
                 clock_realtime: false,
                 huge_pages: SnapshotLoadHugePageConfig::Snapshot,
             },
@@ -1414,6 +1497,12 @@ mod tests {
         )));
         check_unsupported(runtime_request(VmmAction::SetMemoryHotplugDevice(
             MemoryHotplugConfig::default(),
+        )));
+        check_unsupported(runtime_request(VmmAction::SetMemoryBackend(
+            MemBackendConfig {
+                backend_type: MemBackendType::Uffd,
+                backend_path: PathBuf::new(),
+            },
         )));
         check_unsupported(runtime_request(VmmAction::SetEnclaveConfig(
             EnclaveConfig::default(),

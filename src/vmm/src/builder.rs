@@ -3,6 +3,7 @@
 
 //! Enables pre-boot setup, instantiation and booting of a Firecracker VMM.
 
+use std::collections::HashMap;
 use std::fmt::Debug;
 use std::io;
 #[cfg(feature = "gdb")]
@@ -33,7 +34,7 @@ use crate::devices::virtio::block::device::Block;
 use crate::devices::virtio::device::VirtioDevice;
 use crate::devices::virtio::mem::{VIRTIO_MEM_DEFAULT_SLOT_SIZE_MIB, VirtioMem};
 use crate::devices::virtio::net::Net;
-use crate::devices::virtio::pmem::device::Pmem;
+use crate::devices::virtio::pmem::device::{BackendPmem, Pmem, PmemError};
 use crate::devices::virtio::rng::Entropy;
 use crate::devices::virtio::vsock::{Vsock, VsockUnixBackend};
 #[cfg(feature = "gdb")]
@@ -42,7 +43,11 @@ use crate::initrd::{InitrdConfig, InitrdError};
 use crate::logger::debug;
 #[cfg(target_arch = "aarch64")]
 use crate::logger::warn;
-use crate::persist::{MicrovmState, MicrovmStateError};
+use crate::memory_backend::MemoryBackend;
+use crate::persist::{
+    GuestMemoryFromUffdError, MappingsMemoryError, MicrovmState, MicrovmStateError,
+    guest_memory_from_mappings, guest_memory_from_uffd,
+};
 use crate::resources::VmResources;
 use crate::seccomp::BpfThreadMap;
 use crate::snapshot::Persist;
@@ -50,10 +55,13 @@ use crate::utils::{u32_mib_to_bytes, u64_to_usize};
 use crate::vmm_config::boot_source::{
     DEFAULT_KERNEL_CMDLINE, append_root_device_cmdline, build_cmdline,
 };
+#[cfg(feature = "cladefs")]
+use crate::vmm_config::cladefs::CladefsDeviceConfig;
 use crate::vmm_config::instance_info::{InstanceInfo, VmState};
 use crate::vmm_config::machine_config::{MachineConfig, MachineConfigError};
 use crate::vmm_config::memory_hotplug::MemoryHotplugConfig;
 use crate::vmm_config::pmem::PmemConfig;
+use crate::vmm_config::snapshot::{MemBackendConfig, MemBackendType};
 use crate::vstate::kvm::{Kvm, KvmError};
 use crate::vstate::memory::GuestRegionMmap;
 #[cfg(target_arch = "aarch64")]
@@ -86,6 +94,18 @@ pub enum StartMicrovmError {
     CreateNetDevice(crate::devices::virtio::net::NetError),
     /// Cannot create pmem device: {0}
     CreatePmemDevice(#[from] crate::devices::virtio::pmem::device::PmemError),
+    /// Cannot create extent-store device: {0}
+    #[cfg(feature = "cladefs")]
+    CreateExtentDevice(#[from] crate::devices::virtio::extent::ExtentError),
+    /// Cannot create the vCPU that maps extent-store devices' DAX windows for the guest: {0}
+    #[cfg(all(feature = "cladefs", target_arch = "x86_64"))]
+    ExtentPrefault(io::Error),
+    /// Extent-store devices attach over virtio-PCI alone: start Firecracker with --enable-pci
+    #[cfg(feature = "cladefs")]
+    ExtentDevicesNeedPci,
+    /// Cannot start the thread that starts extent-store devices' threads: {0}
+    #[cfg(feature = "cladefs")]
+    ExtentThreads(io::Error),
     /// Error creating legacy device: {0}
     #[cfg(target_arch = "x86_64")]
     CreateLegacyDevice(device_manager::legacy::LegacyDeviceError),
@@ -96,6 +116,12 @@ pub enum StartMicrovmError {
     EnablePVTime(crate::arch::VcpuArchError),
     /// Invalid Memory Configuration: {0}
     GuestMemory(crate::vstate::memory::MemoryError),
+    /// Cannot hand guest memory to its memory backend: {0}
+    MemoryBackend(GuestMemoryFromUffdError),
+    /// Cannot make guest memory of its memory backend's mappings: {0}
+    MappingsMemory(MappingsMemoryError),
+    /// A memory backend serves anonymous guest memory, which a vhost-user device's back-end can't map
+    MemoryBackendVhostUser,
     /// Error with initrd initialization: {0}.
     Initrd(#[from] InitrdError),
     /// Internal error while starting microVM: {0}
@@ -170,6 +196,8 @@ pub fn build_microvm_for_boot(
 ) -> Result<Arc<Mutex<Vmm>>, StartMicrovmError> {
     // Timestamp for measuring microVM boot duration.
     let request_ts = TimestampUs::default();
+    #[cfg(feature = "cladefs")]
+    confine_extent_threads(seccomp_filters)?;
 
     // Reject an out-of-range vCPU count before doing any work for the boot.
     let vcpu_count = kvm_vcpu_count(&vm_resources.machine_config)?;
@@ -179,10 +207,6 @@ pub fn build_microvm_for_boot(
         .builder
         .as_ref()
         .ok_or(StartMicrovmError::MissingKernelConfig)?;
-
-    let guest_memory = vm_resources
-        .allocate_guest_memory()
-        .map_err(StartMicrovmError::GuestMemory)?;
 
     // Clone the command-line so that a failed boot doesn't pollute the original.
     // If the user didn't provide boot_args, use the KVM-specific default.
@@ -202,25 +226,27 @@ pub fn build_microvm_for_boot(
     // Build custom CPU config if a custom template is provided.
     let mut vm = KvmVm::new(kvm)?;
     let mut vcpus = vm.create_vcpus(vcpu_count)?;
-    vm.register_dram_memory_regions(guest_memory)?;
-
     // Allocate memory as soon as possible to make hotpluggable memory available to all consumers,
     // before they clone the GuestMemoryMmap object
-    let virtio_mem_addr = if let Some(memory_hotplug) = &vm_resources.memory_hotplug {
-        let addr = allocate_virtio_mem_address(&vm, memory_hotplug.total_size_mib)?;
-        let hotplug_memory_region = vm_resources
-            .allocate_memory_region(
-                addr,
-                u64_to_usize(u32_mib_to_bytes(memory_hotplug.total_size_mib)),
-            )
-            .map_err(StartMicrovmError::GuestMemory)?;
-        vm.register_hotpluggable_memory_region(
-            hotplug_memory_region,
-            u64_to_usize(u32_mib_to_bytes(memory_hotplug.slot_size_mib)),
-        )?;
-        Some(addr)
-    } else {
-        None
+    let BootMemory {
+        dram,
+        hotpluggable,
+        mut pmem,
+        uffd,
+        memory_backend,
+    } = allocate_guest_memory(&vm, vm_resources, seccomp_filters)?;
+    vm.register_dram_memory_regions(dram)?;
+    vm.set_uffd(uffd);
+    vm.set_memory_backend(memory_backend);
+    let virtio_mem_addr = match (hotpluggable, &vm_resources.memory_hotplug) {
+        (Some((addr, hotplug_memory_region)), Some(memory_hotplug)) => {
+            vm.register_hotpluggable_memory_region(
+                hotplug_memory_region,
+                u64_to_usize(u32_mib_to_bytes(memory_hotplug.slot_size_mib)),
+            )?;
+            Some(addr)
+        }
+        _ => None,
     };
 
     let kvm_vm = Arc::new(vm);
@@ -274,12 +300,31 @@ pub fn build_microvm_for_boot(
         vm_resources.net_builder.iter(),
         event_manager,
     )?;
+    // cladefs board 14666: the backend's pmem devices that are extent devices' windows, by ID.
+    #[cfg(feature = "cladefs")]
+    let pmem_windows = crate::devices::virtio::extent::pmem_windows(
+        &kvm_vm,
+        pmem.iter()
+            .map(|(id, memory)| (id.as_str(), &memory.config_space)),
+    );
     attach_pmem_devices(
         &mut device_manager,
         &vm,
         &mut boot_cmdline,
         &vm_resources.pmem.configs,
+        &mut pmem,
         event_manager,
+    )?;
+    #[cfg(feature = "cladefs")]
+    attach_extent_devices(
+        &mut device_manager,
+        &vm,
+        &mut boot_cmdline,
+        &vm_resources.cladefs.configs,
+        &pmem_windows,
+        event_manager,
+        vm_resources.pci_enabled,
+        vm_resources.machine_config.vcpu_count,
     )?;
 
     if let Some(unix_vsock) = vm_resources.vsock.get() {
@@ -350,6 +395,7 @@ pub fn build_microvm_for_boot(
         instance_info: instance_info.clone(),
         machine_config: vm_resources.machine_config.clone(),
         boot_source_config: vm_resources.boot_source.config.clone(),
+        memory_backend: vm_resources.memory_backend.clone(),
         shutdown_exit_code: None,
         vm,
         device_manager,
@@ -456,12 +502,15 @@ pub fn build_microvm_from_snapshot(
     microvm_state: MicrovmState,
     guest_memory: Vec<GuestRegionMmap>,
     uffd: Option<Uffd>,
+    memory_backend: Option<Arc<MemoryBackend>>,
     seccomp_filters: &BpfThreadMap,
     vm_resources: &mut VmResources,
     clock_realtime: bool,
 ) -> Result<Arc<Mutex<Vmm>>, BuildMicrovmFromSnapshotError> {
     // Build Vmm.
     debug!("event_start: build microvm from snapshot");
+    #[cfg(feature = "cladefs")]
+    confine_extent_threads(seccomp_filters)?;
 
     // Reject an out-of-range vCPU count before doing any work for the restore.
     let vcpu_count = kvm_vcpu_count(&vm_resources.machine_config)?;
@@ -519,6 +568,7 @@ pub fn build_microvm_from_snapshot(
     vm_resources.boot_source.config = microvm_state.vm_info.boot_source;
 
     vm.set_uffd(uffd);
+    vm.set_memory_backend(memory_backend);
 
     let kvm_vm = Arc::new(vm);
     let vm = Vm::Kvm(kvm_vm.clone());
@@ -543,6 +593,7 @@ pub fn build_microvm_from_snapshot(
         instance_info: instance_info.clone(),
         machine_config: vm_resources.machine_config.clone(),
         boot_source_config: vm_resources.boot_source.config.clone(),
+        memory_backend: vm_resources.memory_backend.clone(),
         shutdown_exit_code: None,
         vm,
         device_manager,
@@ -632,6 +683,165 @@ fn attach_entropy_device(
         event_manager,
         false,
     )
+}
+
+/// A booted VM's guest memory.
+#[derive(Debug)]
+struct BootMemory {
+    /// Its DRAM's regions.
+    dram: Vec<GuestRegionMmap>,
+    /// Its hotpluggable memory's region, with its address, if it has any.
+    hotpluggable: Option<(GuestAddress, GuestRegionMmap)>,
+    /// The memory of its pmem devices the memory backend serves (`size_mib`), by ID.
+    pmem: HashMap<String, BackendPmem>,
+    /// The userfaultfd its `Uffd` memory backend serves it through, if it has one.
+    uffd: Option<Uffd>,
+    /// Its `Mappings` memory backend, if it has one.
+    memory_backend: Option<Arc<MemoryBackend>>,
+}
+
+impl BootMemory {
+    /// The memory of `regions`, made in one piece, laid out as a snapshot's memory is: DRAM's,
+    /// then the hotpluggable memory's last, if `hotpluggable` gives its address.
+    fn split(
+        mut regions: Vec<GuestRegionMmap>,
+        hotpluggable: Option<GuestAddress>,
+        pmem: HashMap<String, BackendPmem>,
+    ) -> Self {
+        let hotpluggable = hotpluggable.map(|addr| {
+            let region = regions
+                .pop()
+                .expect("the hotpluggable memory's region, last");
+            (addr, region)
+        });
+        Self {
+            dram: regions,
+            hotpluggable,
+            pmem,
+            uffd: None,
+            memory_backend: None,
+        }
+    }
+}
+
+/// The memory of the VM `vm_resources` boot into `vm`.
+fn allocate_guest_memory(
+    vm: &KvmVm,
+    vm_resources: &VmResources,
+    seccomp_filters: &BpfThreadMap,
+) -> Result<BootMemory, StartMicrovmError> {
+    match &vm_resources.memory_backend {
+        Some(backend) => allocate_backend_memory(vm, vm_resources, backend, seccomp_filters),
+        None => allocate_local_memory(vm, vm_resources),
+    }
+}
+
+/// The hotpluggable memory's region of the VM `vm_resources` boot into `vm`, if it has any: its
+/// address and size.
+fn hotpluggable_region(
+    vm: &KvmVm,
+    vm_resources: &VmResources,
+) -> Result<Option<(GuestAddress, usize)>, StartMicrovmError> {
+    (vm_resources.memory_hotplug.as_ref())
+        .map(|memory_hotplug| {
+            let addr = allocate_virtio_mem_address(vm, memory_hotplug.total_size_mib)?;
+            let size = u64_to_usize(u32_mib_to_bytes(memory_hotplug.total_size_mib));
+            Ok((addr, size))
+        })
+        .transpose()
+}
+
+/// The memory of the VM `vm_resources` boot into `vm`, handed to its memory `backend` as a
+/// restored VM's is (`persist::guest_memory_from_uffd`), in one piece, with that of the pmem
+/// devices the backend serves. Refused with a vhost-user device, whose back-end can't map such
+/// memory.
+fn allocate_backend_memory(
+    vm: &KvmVm,
+    vm_resources: &VmResources,
+    backend: &MemBackendConfig,
+    seccomp_filters: &BpfThreadMap,
+) -> Result<BootMemory, StartMicrovmError> {
+    if vm_resources.vhost_user_device_used() {
+        return Err(StartMicrovmError::MemoryBackendVhostUser);
+    }
+    let hotpluggable = hotpluggable_region(vm, vm_resources)?;
+    let regions = crate::arch::arch_memory_regions(crate::utils::mib_to_bytes(
+        vm_resources.machine_config.mem_size_mib,
+    ));
+    let pmem = (vm_resources.pmem.configs.iter())
+        .filter_map(|config| Some((config.id.as_str(), config.size_mib?)))
+        .map(|(id, size_mib)| Ok((id, BackendPmem::allocate(vm, size_mib << 20)?)))
+        .collect::<Result<Vec<_>, PmemError>>()?;
+    let handed: Vec<_> = pmem.iter().map(|(id, memory)| (*id, memory)).collect();
+    let regions = regions.into_iter().chain(hotpluggable);
+    let machine = &vm_resources.machine_config;
+    let (guest_memory, uffd, memory_backend) = match backend.backend_type {
+        MemBackendType::Mappings => {
+            let (guest_memory, memory_backend) = guest_memory_from_mappings(
+                &backend.backend_path,
+                regions,
+                &handed,
+                machine.track_dirty_pages,
+                machine.huge_pages,
+                seccomp_filters,
+            )
+            .map_err(StartMicrovmError::MappingsMemory)?;
+            (guest_memory, None, Some(memory_backend))
+        }
+        _ => {
+            let (guest_memory, uffd) = guest_memory_from_uffd(
+                &backend.backend_path,
+                regions,
+                &handed,
+                machine.track_dirty_pages,
+                machine.huge_pages,
+            )
+            .map_err(StartMicrovmError::MemoryBackend)?;
+            (guest_memory, Some(uffd), None)
+        }
+    };
+    let pmem = (pmem.into_iter())
+        .map(|(id, memory)| (id.to_string(), memory))
+        .collect();
+    Ok(BootMemory {
+        uffd,
+        memory_backend,
+        ..BootMemory::split(guest_memory, hotpluggable.map(|(addr, _)| addr), pmem)
+    })
+}
+
+/// The memory of the VM `vm_resources` boot into `vm`, with no memory backend.
+fn allocate_local_memory(
+    vm: &KvmVm,
+    vm_resources: &VmResources,
+) -> Result<BootMemory, StartMicrovmError> {
+    refuse_backend_pmem(vm_resources)?;
+    let dram = vm_resources
+        .allocate_guest_memory()
+        .map_err(StartMicrovmError::GuestMemory)?;
+    let hotpluggable = hotpluggable_region(vm, vm_resources)?
+        .map(|(addr, size)| {
+            let region = vm_resources
+                .allocate_memory_region(addr, size)
+                .map_err(StartMicrovmError::GuestMemory)?;
+            Ok::<_, StartMicrovmError>((addr, region))
+        })
+        .transpose()?;
+    Ok(BootMemory {
+        dram,
+        hotpluggable,
+        pmem: HashMap::new(),
+        uffd: None,
+        memory_backend: None,
+    })
+}
+
+/// Refuses pmem devices of `size_mib` with no memory backend to serve them.
+fn refuse_backend_pmem(vm_resources: &VmResources) -> Result<(), StartMicrovmError> {
+    match (vm_resources.pmem.configs.iter()).any(PmemConfig::backend_served) {
+        true => Err(PmemError::NoMemoryBackend.into()),
+        false => Ok(()),
+    }
 }
 
 fn allocate_virtio_mem_address(
@@ -744,6 +954,7 @@ fn attach_pmem_devices(
     vm: &Vm,
     cmdline: &mut LoaderKernelCmdline,
     configs: &[PmemConfig],
+    backend: &mut HashMap<String, BackendPmem>,
     event_manager: &mut EventManager,
 ) -> Result<(), StartMicrovmError> {
     let kvm_vm = vm.as_kvm().ok_or(AttachDeviceError::NotSupported)?;
@@ -756,10 +967,135 @@ fn attach_pmem_devices(
             }
         }
         let id = config.id.clone();
-        let pmem = Pmem::new(kvm_vm.clone(), config.clone())?;
+        let pmem = Pmem::new(kvm_vm.clone(), config.clone(), backend.remove(&id))?;
         let device = Arc::new(Mutex::new(pmem));
 
         device_manager.attach_boot_virtio_device(vm, id, device, cmdline, event_manager, false)?;
+    }
+    Ok(())
+}
+
+/// cladefs: starts the threads of extent devices, and those cladefs starts for them, under the VMM
+/// thread's seccomp filter, and that alone (TASK-50.1): from a thread of their own, started here,
+/// before any filter is installed, which installs the VMM's, rather than from the thread that asks
+/// for them, as a vCPU's does as the guest activates a device, whose filter they would inherit
+/// for good. The store's client's thread, which receives its daemon's replies, starts as the
+/// device is made, before the VMM thread installs its filter; the DAX window's and the device's
+/// workers' as the guest activates it.
+#[cfg(feature = "cladefs")]
+fn confine_extent_threads(seccomp_filters: &BpfThreadMap) -> Result<(), StartMicrovmError> {
+    use std::sync::mpsc;
+
+    type Start = (
+        String,
+        Box<dyn FnOnce() + Send>,
+        mpsc::SyncSender<std::io::Result<()>>,
+    );
+
+    /// Asks the spawning thread to start a thread.
+    struct Spawner(Mutex<mpsc::Sender<Start>>);
+
+    impl cladefs::thread::Spawn for Spawner {
+        fn spawn(&self, name: String, run: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
+            let (started, start) = mpsc::sync_channel(1);
+            let gone = || std::io::Error::other("the extent threads' spawner is gone");
+            (self
+                .0
+                .lock()
+                .expect("Poisoned lock")
+                .send((name, run, started)))
+            .map_err(|_| gone())?;
+            start.recv().map_err(|_| gone())?
+        }
+    }
+
+    static CONFINED: std::sync::Once = std::sync::Once::new();
+    let filter = seccomp_filters
+        .get("vmm")
+        .ok_or_else(|| StartMicrovmError::MissingSeccompFilters("vmm".to_string()))?
+        .clone();
+    let mut spawned = Ok(());
+    CONFINED.call_once(|| {
+        let (asks, asked) = mpsc::channel::<Start>();
+        let spawning = std::thread::Builder::new()
+            .name("fc_extent_spawn".into())
+            .spawn(move || {
+                // An alternate stack for the fatal signals' handlers (TASK-137).
+                crate::signal_handler::install_signal_stack();
+                if let Err(err) = crate::seccomp::apply_filter(&filter) {
+                    panic!("Failed to set the VMM's seccomp filter on the extent spawner: {err}");
+                }
+                // Each thread with an alternate stack for the fatal signals' handlers, which the
+                // VMM's filter lets it map (TASK-137).
+                while let Ok((name, run, started)) = asked.recv() {
+                    let run = move || {
+                        crate::signal_handler::install_signal_stack();
+                        run()
+                    };
+                    let _ =
+                        started.send(std::thread::Builder::new().name(name).spawn(run).map(drop));
+                }
+            });
+        spawned = spawning.map(|_| cladefs::thread::set_spawner(Spawner(Mutex::new(asks))));
+    });
+    spawned.map_err(StartMicrovmError::ExtentThreads)
+}
+
+/// Attaches the extent-store devices `configs` describes, with their DAX windows, over virtio-PCI,
+/// which `pci_enabled` says the VM's devices are on: a window is a BAR of its device's, which the
+/// MMIO transport has no way to describe, so the devices are refused on it. On x86-64, KVM maps the
+/// windows' pages for the guest as the extent daemon maps them, with a vCPU of their own, whose ID
+/// follows the guest's `vcpu_count` vCPUs'. Each device has a request queue per vCPU (TASK-276).
+/// cladefs board 14666: a device whose ID is that of one of `pmem_windows`, the memory backend's
+/// pmem devices, has that device's memory as its window, which the guest's driver claims, as the
+/// kernel's command line lists it (`virtio_extent.windows`), rather than `virtio_pmem`.
+#[cfg(feature = "cladefs")]
+#[allow(clippy::too_many_arguments)]
+fn attach_extent_devices(
+    device_manager: &mut DeviceManager,
+    vm: &Vm,
+    cmdline: &mut LoaderKernelCmdline,
+    configs: &[CladefsDeviceConfig],
+    pmem_windows: &HashMap<String, crate::devices::virtio::extent::PmemWindow>,
+    event_manager: &mut EventManager,
+    pci_enabled: bool,
+    vcpu_count: u16,
+) -> Result<(), StartMicrovmError> {
+    use crate::devices::virtio::extent::Extent;
+
+    if configs.is_empty() {
+        return Ok(());
+    }
+    if !pci_enabled {
+        return Err(StartMicrovmError::ExtentDevicesNeedPci);
+    }
+    let kvm_vm = vm.as_kvm().ok_or(AttachDeviceError::NotSupported)?;
+    #[cfg(target_arch = "x86_64")]
+    let mut prefault = None;
+    let mut windows = Vec::new();
+    for config in configs {
+        let id = config.id.clone();
+        let pmem_window = pmem_windows.get(&id).copied();
+        windows.extend(pmem_window.map(|window| format!("{:#x}", window.start)));
+        #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
+        let mut extent = Extent::new(kvm_vm.clone(), config.clone(), pmem_window)?;
+        #[cfg(target_arch = "x86_64")]
+        if config.dax_window_size.is_some() {
+            use crate::devices::virtio::extent::KvmPrefault;
+            if prefault.is_none() {
+                let made = KvmPrefault::new(kvm_vm, u64::from(vcpu_count))
+                    .map_err(StartMicrovmError::ExtentPrefault)?;
+                prefault = Some(made.map(Arc::new));
+            }
+            if let Some(Some(prefault)) = &prefault {
+                extent.set_prefault(prefault.clone());
+            }
+        }
+        let device = Arc::new(Mutex::new(extent));
+        device_manager.attach_boot_virtio_device(vm, id, device, cmdline, event_manager, false)?;
+    }
+    if !windows.is_empty() {
+        cmdline.insert_str(format!("virtio_extent.windows={}", windows.join(",")))?;
     }
     Ok(())
 }
@@ -904,6 +1240,7 @@ pub(crate) mod tests {
             instance_info: InstanceInfo::default(),
             machine_config: MachineConfig::default(),
             boot_source_config: BootSourceConfig::default(),
+            memory_backend: None,
             shutdown_exit_code: None,
             vm: Vm::Kvm(Arc::new(vm)),
             device_manager: default_device_manager(),
@@ -922,6 +1259,7 @@ pub(crate) mod tests {
             instance_info: InstanceInfo::default(),
             machine_config: MachineConfig::default(),
             boot_source_config: BootSourceConfig::default(),
+            memory_backend: None,
             shutdown_exit_code: None,
             vm: Vm::Kvm(vm),
             device_manager,
@@ -1100,6 +1438,7 @@ pub(crate) mod tests {
             &vmm.vm,
             cmdline,
             &builder.configs,
+            &mut HashMap::new(),
             event_manager,
         )
         .unwrap();

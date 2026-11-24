@@ -326,10 +326,17 @@ unsafe impl Sync for RawGuestRegionMmap {}
 /// Note: this implements automatic defer for vm_memory::GuestRegionMmap, so it can be used in its place.
 #[derive(Debug)]
 pub struct GuestRegionMmap {
-    /// Held for its `Drop` impl which unmaps the guest memory region.
-    _region: RawGuestRegionMmap,
+    /// Held for its `Drop` impl which unmaps the guest memory region, once every holder of a
+    /// [`GuestMapping`] of it is done too.
+    _region: Arc<RawGuestRegionMmap>,
     proxy: vm_memory::GuestRegionMmap<Option<AtomicBitmap>>,
 }
+
+/// A hold on a guest memory region's host mapping, which stays mapped while it is held, its
+/// [`GuestRegionMmap`] gone or not: what a memory backend mapping into the region holds, so that
+/// it never maps into address space freed and used again.
+#[derive(Debug, Clone)]
+pub struct GuestMapping(#[allow(dead_code)] Arc<RawGuestRegionMmap>);
 
 impl Deref for GuestRegionMmap {
     type Target = vm_memory::GuestRegionMmap<Option<AtomicBitmap>>;
@@ -386,10 +393,15 @@ impl GuestRegionMmap {
         assert!(region.mmap_size >= mmap_region.size());
 
         Ok(GuestRegionMmap {
-            _region: region,
+            _region: Arc::new(region),
             proxy: vm_memory::GuestRegionMmap::new(mmap_region, guest_base)
                 .ok_or(MemoryError::VmMemoryError)?,
         })
+    }
+
+    /// A hold on the region's host mapping ([`GuestMapping`]).
+    pub(crate) fn mapping(&self) -> GuestMapping {
+        GuestMapping(Arc::clone(&self._region))
     }
 }
 

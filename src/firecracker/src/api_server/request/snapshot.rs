@@ -53,6 +53,8 @@ pub(crate) fn parse_patch_vm_state(body: &Body) -> Result<ParsedRequest, Request
 }
 
 fn parse_put_snapshot_create(body: &Body) -> Result<ParsedRequest, RequestError> {
+    // `mem_file_path` may be missing: a `Mappings` memory backend persists guest memory itself,
+    // which the VMM checks, knowing the backend.
     let snapshot_config = serde_json::from_slice::<CreateSnapshotParams>(body.raw())?;
     Ok(ParsedRequest::new_sync(VmmAction::CreateSnapshot(
         snapshot_config,
@@ -111,6 +113,8 @@ fn parse_put_snapshot_load(body: &Body) -> Result<ParsedRequest, RequestError> {
         resume_vm: snapshot_config.resume_vm,
         network_overrides: snapshot_config.network_overrides,
         vsock_override: snapshot_config.vsock_override,
+        #[cfg(feature = "cladefs")]
+        cladefs_overrides: snapshot_config.cladefs_overrides,
         clock_realtime: snapshot_config.clock_realtime,
         huge_pages: snapshot_config.huge_pages,
     };
@@ -124,6 +128,13 @@ fn parse_put_snapshot_load(body: &Body) -> Result<ParsedRequest, RequestError> {
     }
 
     Ok(parsed_req)
+}
+
+/// `PUT /memory-backend`: the handler a booted VM's memory is handed to, as `/snapshot/load`'s
+/// `mem_backend` is a restored VM's.
+pub(crate) fn parse_put_memory_backend(body: &Body) -> Result<ParsedRequest, RequestError> {
+    let config = serde_json::from_slice::<MemBackendConfig>(body.raw())?;
+    Ok(ParsedRequest::new_sync(VmmAction::SetMemoryBackend(config)))
 }
 
 #[cfg(test)]
@@ -149,8 +160,10 @@ mod tests {
         let expected_config = CreateSnapshotParams {
             snapshot_type: SnapshotType::Diff,
             snapshot_path: PathBuf::from("foo"),
-            mem_file_path: PathBuf::from("bar"),
+            mem_file_path: Some(PathBuf::from("bar")),
             sync_snapshot_files: true,
+            #[cfg(feature = "cladefs")]
+            for_migration: false,
         };
         assert_eq!(
             vmm_action_from_request(parse_put_snapshot(&Body::new(body), Some("create")).unwrap()),
@@ -166,8 +179,10 @@ mod tests {
         let expected_config = CreateSnapshotParams {
             snapshot_type: SnapshotType::Diff,
             snapshot_path: PathBuf::from("foo"),
-            mem_file_path: PathBuf::from("bar"),
+            mem_file_path: Some(PathBuf::from("bar")),
             sync_snapshot_files: false,
+            #[cfg(feature = "cladefs")]
+            for_migration: false,
         };
         assert_eq!(
             vmm_action_from_request(parse_put_snapshot(&Body::new(body), Some("create")).unwrap()),
@@ -181,12 +196,53 @@ mod tests {
         let expected_config = CreateSnapshotParams {
             snapshot_type: SnapshotType::Full,
             snapshot_path: PathBuf::from("foo"),
-            mem_file_path: PathBuf::from("bar"),
+            mem_file_path: Some(PathBuf::from("bar")),
             sync_snapshot_files: true,
+            #[cfg(feature = "cladefs")]
+            for_migration: false,
         };
         assert_eq!(
             vmm_action_from_request(parse_put_snapshot(&Body::new(body), Some("create")).unwrap()),
             VmmAction::CreateSnapshot(expected_config)
+        );
+
+        #[cfg(feature = "cladefs")]
+        {
+            let body = r#"{
+                "snapshot_path": "foo",
+                "mem_file_path": "bar",
+                "snapshot_type": "Diff",
+                "for_migration": true
+            }"#;
+            let expected_config = CreateSnapshotParams {
+                snapshot_type: SnapshotType::Diff,
+                snapshot_path: PathBuf::from("foo"),
+                mem_file_path: Some(PathBuf::from("bar")),
+                sync_snapshot_files: true,
+                for_migration: true,
+            };
+            assert_eq!(
+                vmm_action_from_request(
+                    parse_put_snapshot(&Body::new(body), Some("create")).unwrap()
+                ),
+                VmmAction::CreateSnapshot(expected_config)
+            );
+        }
+
+        // Neither: a Mappings memory backend persists guest memory, which the VMM checks.
+        let neither = r#"{ "snapshot_path": "foo" }"#;
+        assert_eq!(
+            vmm_action_from_request(
+                parse_put_snapshot(&Body::new(neither), Some("create")).unwrap()
+            ),
+            VmmAction::CreateSnapshot(CreateSnapshotParams {
+                snapshot_type: SnapshotType::Full,
+                snapshot_path: PathBuf::from("foo"),
+                mem_file_path: None,
+                sync_snapshot_files: true,
+                #[cfg(feature = "cladefs")]
+                for_migration: false,
+            })
         );
 
         let invalid_body = r#"{
@@ -213,6 +269,8 @@ mod tests {
             resume_vm: false,
             network_overrides: vec![],
             vsock_override: None,
+            #[cfg(feature = "cladefs")]
+            cladefs_overrides: vec![],
             clock_realtime: false,
             huge_pages: SnapshotLoadHugePageConfig::Hugetlbfs2M,
         };
@@ -246,6 +304,8 @@ mod tests {
             resume_vm: false,
             network_overrides: vec![],
             vsock_override: None,
+            #[cfg(feature = "cladefs")]
+            cladefs_overrides: vec![],
             clock_realtime: false,
             huge_pages: SnapshotLoadHugePageConfig::Snapshot,
         };
@@ -280,6 +340,8 @@ mod tests {
             resume_vm: true,
             network_overrides: vec![],
             vsock_override: None,
+            #[cfg(feature = "cladefs")]
+            cladefs_overrides: vec![],
             clock_realtime: false,
             huge_pages: SnapshotLoadHugePageConfig::Snapshot,
         };
@@ -322,6 +384,8 @@ mod tests {
                 host_dev_name: String::from("vmtap2"),
             }],
             vsock_override: None,
+            #[cfg(feature = "cladefs")]
+            cladefs_overrides: vec![],
             clock_realtime: false,
             huge_pages: SnapshotLoadHugePageConfig::Snapshot,
         };
@@ -352,6 +416,8 @@ mod tests {
             resume_vm: true,
             network_overrides: vec![],
             vsock_override: None,
+            #[cfg(feature = "cladefs")]
+            cladefs_overrides: vec![],
             clock_realtime: false,
             huge_pages: SnapshotLoadHugePageConfig::Snapshot,
         };
@@ -479,5 +545,29 @@ mod tests {
             "invalid": "Paused"
         }"#;
         parse_patch_vm_state(&Body::new(invalid_body)).unwrap_err();
+    }
+    #[test]
+    fn test_parse_put_memory_backend_request() {
+        use std::path::PathBuf;
+
+        parse_put_memory_backend(&Body::new("invalid_payload")).unwrap_err();
+        // A field it doesn't have.
+        parse_put_memory_backend(&Body::new(
+            r#"{"backend_type": "Uffd", "backend_path": "/uffd.sock", "other": 1}"#,
+        ))
+        .unwrap_err();
+
+        assert_eq!(
+            vmm_action_from_request(
+                parse_put_memory_backend(&Body::new(
+                    r#"{"backend_type": "Uffd", "backend_path": "/uffd.sock"}"#,
+                ))
+                .unwrap()
+            ),
+            VmmAction::SetMemoryBackend(MemBackendConfig {
+                backend_type: MemBackendType::Uffd,
+                backend_path: PathBuf::from("/uffd.sock"),
+            })
+        );
     }
 }

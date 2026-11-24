@@ -27,12 +27,15 @@ pub enum SnapshotType {
 /// 1) A file that contains the guest memory to be loaded,
 /// 2) An UDS where a custom page-fault handler process is listening for the UFFD set up by
 ///    Firecracker to handle its guest memory page faults.
-#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 pub enum MemBackendType {
     /// Guest memory contents will be loaded from a file.
     File,
     /// Guest memory will be served through UFFD by a separate process.
     Uffd,
+    /// Guest memory is made of the mappings a separate process lists, which it serves through
+    /// UFFD, and persists itself when a snapshot is made (`memory_backend`).
+    Mappings,
 }
 
 /// Stores the configuration that will be used for creating a snapshot.
@@ -45,12 +48,20 @@ pub struct CreateSnapshotParams {
     pub snapshot_type: SnapshotType,
     /// Path to the file that will contain the microVM state.
     pub snapshot_path: PathBuf,
-    /// Path to the file that will contain the guest memory.
-    pub mem_file_path: PathBuf,
+    /// Path to the file that will contain the guest memory: required, unless a `Mappings` memory
+    /// backend persists guest memory itself.
+    #[serde(default)]
+    pub mem_file_path: Option<PathBuf>,
     /// Whether to fsync the snapshot state and guest memory files.
     /// Activated virtio-block devices are always fsync'd, independently of this.
     #[serde(default = "default_sync_snapshot_files")]
     pub sync_snapshot_files: bool,
+    /// cladefs: snapshot for live migration — records extent-store device state without requiring
+    /// a guest filesystem freeze and without making a cell version. Restoring opens the
+    /// handed-over cell directly instead of forking from a version.
+    #[cfg(feature = "cladefs")]
+    #[serde(default)]
+    pub for_migration: bool,
 }
 
 /// Default value for [CreateSnapshotParams::sync_snapshot_files].
@@ -66,6 +77,29 @@ pub struct NetworkOverride {
     pub iface_id: String,
     /// The new name of the interface to be assigned
     pub host_dev_name: String,
+}
+
+/// cladefs: has an extent-store device restored from a snapshot open the store at `path_on_host`,
+/// forked from the snapshot's version of its cell if it doesn't exist, rather than the store the
+/// snapshotted VM had: a store of its own for each VM restored from one snapshot (TASK-39.1), on
+/// any host, served by the extent daemon at `cladefsd_socket`.
+#[cfg(feature = "cladefs")]
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CladefsOverride {
+    /// The ID of the extent-store device to modify.
+    pub id: String,
+    /// The store's directory, if not the snapshotted VM's.
+    #[serde(default)]
+    pub path_on_host: Option<String>,
+    /// The extent daemon's socket, if not the snapshotted VM's.
+    #[serde(default)]
+    pub cladefsd_socket: Option<String>,
+    /// Where the restored guest's data requests go over vsock, if its device sent them so: its
+    /// port, and the path this VM's vsock device connects them to (cladefs board 14663). A
+    /// snapshot never holds it, as the path is each VM's own.
+    #[serde(default)]
+    pub stream: Option<crate::vmm_config::cladefs::CladefsStreamConfig>,
 }
 
 /// Allows for changing the host UDS of the vsock backend during snapshot restore
@@ -119,6 +153,9 @@ pub struct LoadSnapshotParams {
     pub network_overrides: Vec<NetworkOverride>,
     /// When set, the vsock backend UDS path will be overridden
     pub vsock_override: Option<VsockOverride>,
+    /// cladefs: the extent-store devices whose stores to override on load.
+    #[cfg(feature = "cladefs")]
+    pub cladefs_overrides: Vec<CladefsOverride>,
     /// [x86_64 only] When set to true, passes `KVM_CLOCK_REALTIME` to `KVM_SET_CLOCK` on restore,
     /// advancing kvmclock by the wall-clock time elapsed since the snapshot was taken. When false
     /// (default), kvmclock resumes from where it was at snapshot time.
@@ -157,6 +194,10 @@ pub struct LoadSnapshotConfig {
     /// Whether or not to override the vsock backend UDS path.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vsock_override: Option<VsockOverride>,
+    /// cladefs: the extent-store devices whose stores to override on load.
+    #[cfg(feature = "cladefs")]
+    #[serde(default)]
+    pub cladefs_overrides: Vec<CladefsOverride>,
     /// [x86_64 only] When set to true, passes `KVM_CLOCK_REALTIME` to `KVM_SET_CLOCK` on restore.
     #[serde(default)]
     pub clock_realtime: bool,
@@ -165,14 +206,33 @@ pub struct LoadSnapshotConfig {
     pub huge_pages: SnapshotLoadHugePageConfig,
 }
 
-/// Stores the configuration used for managing snapshot memory.
-#[derive(Debug, PartialEq, Eq, Deserialize)]
+/// Stores the configuration used for managing guest memory: a snapshot's, and a booted VM's
+/// (`PUT /memory-backend`, `Uffd` alone).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct MemBackendConfig {
     /// Path to the backend used to handle the guest memory.
     pub backend_path: PathBuf,
     /// Specifies the guest memory backend type.
     pub backend_type: MemBackendType,
+}
+
+/// Errors of a booted VM's memory backend.
+#[derive(Debug, thiserror::Error, displaydoc::Display, PartialEq, Eq)]
+pub enum MemoryBackendConfigError {
+    /// A booted VM's memory backend must be `Uffd` or `Mappings`: `{0:?}` names a snapshot's memory alone
+    NotUffd(MemBackendType),
+}
+
+impl MemBackendConfig {
+    /// Checks the backend may serve a booted VM's memory: `Uffd` or `Mappings`, as there is no
+    /// snapshot memory to load.
+    pub fn validate_for_boot(&self) -> Result<(), MemoryBackendConfigError> {
+        match self.backend_type {
+            MemBackendType::Uffd | MemBackendType::Mappings => Ok(()),
+            other => Err(MemoryBackendConfigError::NotUffd(other)),
+        }
+    }
 }
 
 /// The microVM state options.
