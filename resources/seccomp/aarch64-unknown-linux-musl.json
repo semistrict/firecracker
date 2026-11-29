@@ -91,6 +91,18 @@
                 "comment": "Needed for vsock"
             },
             {
+                "syscall": "bind",
+                "comment": "cladefs board 14663: an extent device's stream listener, bound as a device is made or its cell reopened"
+            },
+            {
+                "syscall": "listen",
+                "comment": "cladefs board 14663: an extent device's stream listener, bound as a device is made or its cell reopened"
+            },
+            {
+                "syscall": "unlinkat",
+                "comment": "cladefs board 14663: an extent device's stream listener, bound as a device is made or its cell reopened, a stale socket removed"
+            },
+            {
                 "syscall": "fstat",
                 "comment": "Used for drive patching & rescanning, for reading the local timezone from /etc/localtime"
             },
