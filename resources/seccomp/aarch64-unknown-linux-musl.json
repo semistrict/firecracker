@@ -612,6 +612,19 @@
             },
             {
                 "syscall": "ioctl",
+                "comment": "Used by the Mappings memory backend to write-protect a window's Entry::Zeros mapping (cladefs board 14870)",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 3222841862,
+                        "comment": "UFFDIO_WRITEPROTECT"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
                 "comment": "Used to make vsock UDS nonblocking",
                 "args": [
                     {

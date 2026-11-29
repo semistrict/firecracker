@@ -55,7 +55,30 @@ use std::sync::{Arc, Mutex, Weak};
 
 use libc::iovec;
 use serde::{Deserialize, Serialize};
-use userfaultfd::{RegisterMode, Uffd, UffdBuilder};
+use userfaultfd::{FeatureFlags, RegisterMode, Uffd, UffdBuilder};
+
+/// `UFFD_FEATURE_WP_HUGETLBFS_SHMEM` (Linux 5.19): write-protection on shmem/memfd ranges.
+const UFFD_FEATURE_WP_HUGETLBFS_SHMEM: u64 = 1 << 12;
+/// `UFFD_FEATURE_WP_UNPOPULATED` (Linux 5.19): write-protection markers on unpopulated anonymous
+/// PTEs, so a disk window's `Entry::Zeros` pages fault on first write without allocating RAM on
+/// reads (cladefs board 14870).
+const UFFD_FEATURE_WP_UNPOPULATED: u64 = 1 << 13;
+/// `UFFDIO_REGISTER_MODE_WP`, which the crate names only with its `linux5_7` feature.
+const UFFDIO_REGISTER_MODE_WP: u64 = 1 << 1;
+/// `UFFDIO_WRITEPROTECT`: `_IOWR(0xaa, 0x06, struct uffdio_writeprotect)`.
+const UFFDIO_WRITEPROTECT: libc::c_ulong = (3 << 30)
+    | ((std::mem::size_of::<UffdioWriteProtect>() as libc::c_ulong) << 16)
+    | (0xaa << 8)
+    | 0x06;
+/// `UFFDIO_WRITEPROTECT_MODE_WP`.
+const UFFDIO_WRITEPROTECT_MODE_WP: u64 = 1 << 0;
+
+#[repr(C)]
+struct UffdioWriteProtect {
+    start: u64,
+    len: u64,
+    mode: u64,
+}
 use vmm_sys_util::sock_ctrl_msg::ScmSocket;
 
 use crate::FcExitCode;
@@ -285,13 +308,19 @@ impl MemoryBackend {
         let stream = UnixStream::connect(path).map_err(MemoryBackendError::Connect)?;
         // Kernel faults included (KVM's), which `/dev/userfaultfd` gives an unprivileged process.
         // No events: a remove event would block the VMM thread in `madvise` until the handler read
-        // it.
-        let uffd = UffdBuilder::new()
+        // it. cladefs board 14870: a VM with windows tracks their writes via synchronous uffd-wp
+        // (shmem + unpopulated markers, Linux 5.19+), so disk commits stay O(dirty pages).
+        let mut builder = UffdBuilder::new();
+        builder
             .close_on_exec(true)
             .non_blocking(true)
-            .user_mode_only(false)
-            .create()
-            .map_err(MemoryBackendError::Uffd)?;
+            .user_mode_only(false);
+        if regions.iter().any(|(region, _)| !region.guest_memory) {
+            builder.require_features(FeatureFlags::from_bits_retain(
+                UFFD_FEATURE_WP_HUGETLBFS_SHMEM | UFFD_FEATURE_WP_UNPOPULATED,
+            ));
+        }
+        let uffd = builder.create().map_err(MemoryBackendError::Uffd)?;
         let (described, regions): (Vec<_>, Vec<_>) =
             regions.into_iter().map(|(r, m)| (m, r)).unzip();
         send_frame(
@@ -511,14 +540,35 @@ fn apply(
         }
         let len = usize::try_from(len).expect("checked against the region");
         // Minor faults are of a file's pages alone: anonymous memory takes missing ones.
+        // cladefs board 14870: a window's pages under write protection too (synchronous uffd-wp),
+        // its zeros' included, armed while still PROT_NONE so no vCPU can write an unpopulated
+        // page before the handler learns of it.
+        let tracked = if r.guest_memory {
+            RegisterMode::empty()
+        } else {
+            RegisterMode::from_bits_retain(UFFDIO_REGISTER_MODE_WP)
+        };
         let mode = match entry {
-            Entry::File { .. } => Some(RegisterMode::MISSING | RegisterMode::MINOR),
-            Entry::Lazy { .. } => Some(RegisterMode::MISSING),
-            Entry::Zeros { .. } | Entry::None { .. } => None,
+            Entry::File { .. } => Some(RegisterMode::MISSING | RegisterMode::MINOR | tracked),
+            Entry::Lazy { .. } => Some(RegisterMode::MISSING | tracked),
+            Entry::Zeros { .. } => Some(tracked).filter(|mode| !mode.is_empty()),
+            Entry::None { .. } => None,
         };
         if let Some(mode) = mode {
             uffd.register_with_mode(addr as *mut libc::c_void, len, mode)
                 .map_err(MemoryBackendError::Register)?;
+        }
+        if !r.guest_memory && matches!(entry, Entry::Zeros { .. }) {
+            let mut wp = UffdioWriteProtect {
+                start: addr,
+                len: len as u64,
+                mode: UFFDIO_WRITEPROTECT_MODE_WP,
+            };
+            // SAFETY: UFFDIO_WRITEPROTECT on the range just registered for WP, while still
+            // PROT_NONE so no vCPU can race it.
+            if unsafe { libc::ioctl(uffd.as_raw_fd(), UFFDIO_WRITEPROTECT as _, &mut wp) } < 0 {
+                return Err(MemoryBackendError::Apply(io::Error::last_os_error()));
+            }
         }
         // SAFETY: Opens the range just mapped.
         if unsafe {
