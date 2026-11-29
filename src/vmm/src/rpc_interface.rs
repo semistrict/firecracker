@@ -1451,6 +1451,7 @@ mod tests {
                 cladefsd_socket: String::new(),
                 cache_type: crate::vmm_config::cladefs::CacheType::Writeback,
                 stream: None,
+                disk: false,
             },
         )));
         check_unsupported(runtime_request(VmmAction::ConfigureBootSource(

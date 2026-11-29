@@ -74,6 +74,7 @@ mod tests {
             cladefsd_socket: "/cladefsd.sock".into(),
             cache_type: CacheType::Writeback,
             stream: None,
+            disk: false,
         }
     }
 
