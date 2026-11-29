@@ -11,19 +11,17 @@
 //! host's VMs share.
 //!
 //! The device is cladefs's `virtio_extent` crate, which every VMM hosting it shares: its protocol,
-//! the handling of its requests, its notices, its window and its snapshots. This is Firecracker's
-//! adapter, what the crate's README asks of one: the virtio-PCI transport and its queues, the
-//! window's BAR and memory slot ([`window`]), `KVM_PRE_FAULT_MEMORY`, the threads its requests
-//! are taken on ([`worker`]), and the device in Firecracker's snapshots ([`persist`]).
+//! its notices, its window and its snapshots. This is Firecracker's adapter, what the crate's
+//! README asks of one: the virtio-PCI transport (with no request queues; every guest request goes
+//! over the vsock stream), the window's BAR and memory slot ([`window`]), `KVM_PRE_FAULT_MEMORY`,
+//! and the device in Firecracker's snapshots ([`persist`]).
 
 pub mod device;
 pub mod persist;
 mod window;
-mod worker;
 
 use std::sync::Arc;
 
-pub use virtio_extent::protocol::QUEUE_SIZE as EXTENT_QUEUE_SIZE;
 pub use virtio_extent::{PmemWindow, PrefaultGuestMemory, dax_window_at};
 
 pub use self::device::{Extent, ExtentError};
@@ -56,18 +54,6 @@ pub fn pmem_windows<'a>(
     .collect()
 }
 
-/// The device's request queues, interchangeable, which a driver may use one per CPU of (cladefs
-/// TASK-26.18.5): as many as its VM has vCPUs ([`request_queues`]), each with an MSI-X vector and a
-/// worker of its own, so that no two of the guest's CPUs share one; 4, whatever the VM, before
-/// (TASK-276). At most as many as a VM has vCPUs at most.
-pub const EXTENT_MAX_QUEUES: usize = crate::vstate::vm::MAX_SUPPORTED_KVM_VCPUS as usize;
-
-/// cladefs: the request queues of the device of a VM of `vcpus` vCPUs: one each, one at least, and
-/// [`EXTENT_MAX_QUEUES`] at most (TASK-276).
-pub fn request_queues(vcpus: u16) -> usize {
-    usize::from(vcpus).clamp(1, EXTENT_MAX_QUEUES)
-}
-
 /// The device's configuration change interrupt, as its transport raises it: what tells the guest
 /// of the extent daemon's notices.
 struct ConfigInterrupt(Arc<dyn VirtioInterrupt>);
@@ -83,18 +69,6 @@ impl virtio_extent::ConfigInterrupt for ConfigInterrupt {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// cladefs TASK-276: a queue per vCPU, one at least, as many as a VM has vCPUs at most.
-    #[test]
-    fn a_queue_per_vcpu() {
-        assert_eq!(request_queues(0), 1);
-        assert_eq!(request_queues(1), 1);
-        assert_eq!(request_queues(2), 2);
-        assert_eq!(request_queues(8), 8);
-        assert_eq!(request_queues(32), 32);
-        assert_eq!(request_queues(33), EXTENT_MAX_QUEUES);
-        assert_eq!(EXTENT_MAX_QUEUES, 32);
-    }
 
     /// cladefs TASK-111.4: the transport's configuration change interrupt is what the device's
     /// notices raise.

@@ -1075,12 +1075,10 @@ fn attach_extent_devices(
     let mut windows = Vec::new();
     for config in configs {
         let id = config.id.clone();
-        // cladefs: a request queue per vCPU (TASK-276).
-        let queues = crate::devices::virtio::extent::request_queues(vcpu_count);
         let pmem_window = pmem_windows.get(&id).copied();
         windows.extend(pmem_window.map(|window| format!("{:#x}", window.start)));
         #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
-        let mut extent = Extent::new(kvm_vm.clone(), config.clone(), queues, pmem_window)?;
+        let mut extent = Extent::new(kvm_vm.clone(), config.clone(), pmem_window)?;
         #[cfg(target_arch = "x86_64")]
         if config.dax_window_size.is_some() {
             use crate::devices::virtio::extent::KvmPrefault;

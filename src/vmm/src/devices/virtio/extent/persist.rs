@@ -11,12 +11,10 @@ use serde::{Deserialize, Serialize};
 use virtio_extent::protocol::{check_version, VIRTIO_EXTENT_VERSION};
 
 use super::device::{Extent, ExtentError, Making};
-use super::{PrefaultGuestMemory, EXTENT_QUEUE_SIZE};
-use crate::devices::virtio::device::VirtioDeviceType;
+use super::PrefaultGuestMemory;
 use crate::devices::virtio::persist::{PersistError as VirtioStateError, VirtioDeviceState};
 use crate::snapshot::Persist;
 use crate::vmm_config::cladefs::CladefsDeviceConfig;
-use crate::vstate::memory::GuestMemoryMmap;
 use crate::vstate::vm::KvmVm;
 
 /// What a snapshot of its VM holds of an extent-store device. `device` serializes as a
@@ -34,8 +32,7 @@ pub struct ExtentState {
 
 /// What restoring an extent-store device needs.
 #[derive(Debug)]
-pub struct ExtentConstructorArgs<'a> {
-    pub mem: &'a GuestMemoryMmap,
+pub struct ExtentConstructorArgs {
     pub vm: Arc<KvmVm>,
     /// Maps the window's pages for the guest ahead of its accesses, if given.
     pub prefault: Option<Arc<dyn PrefaultGuestMemory>>,
@@ -55,7 +52,7 @@ pub enum ExtentPersistError {
 
 impl<'a> Persist<'a> for Extent {
     type State = ExtentState;
-    type ConstructorArgs = ExtentConstructorArgs<'a>;
+    type ConstructorArgs = ExtentConstructorArgs;
     type Error = ExtentPersistError;
 
     /// The device's state, once [`Extent::take_snapshot`] took the snapshot of its store, as
@@ -73,36 +70,22 @@ impl<'a> Persist<'a> for Extent {
         state: &Self::State,
     ) -> Result<Self, Self::Error> {
         check_version(state.protocol).map_err(ExtentError::from)?;
-        // cladefs: built as a device's not activated are, then those the driver set up initialized:
-        // it may have set up fewer than the device has, one per CPU of the guest's.
-        let unactivated = VirtioDeviceState {
-            activated: false,
-            ..state.virtio_state.clone()
-        };
-        // cladefs: as many queues as it had, its VM's vCPUs' (TASK-276), which `Extent::make`
-        // bounds.
-        let count = state.virtio_state.queues.len();
-        let mut queues = unactivated.build_queues_checked(
-            constructor_args.mem,
-            VirtioDeviceType::Extent,
-            count,
-            EXTENT_QUEUE_SIZE,
-        )?;
-        if state.virtio_state.activated {
-            for queue in queues.iter_mut().filter(|queue| queue.ready) {
-                queue
-                    .initialize(constructor_args.mem)
-                    .map_err(VirtioStateError::QueueConstruction)?;
-            }
+        if !state.virtio_state.queues.is_empty() {
+            return Err(VirtioStateError::QueueConstruction(
+                crate::devices::virtio::queue::QueueError::InvalidSize(
+                    state.virtio_state.queues.len() as u16,
+                ),
+            )
+            .into());
         }
         let config = CladefsDeviceConfig::from(&state.device.config);
         let making = Making::Restore(&state.device);
         let pmem_window = constructor_args.pmem_window;
-        let mut extent = Extent::make(constructor_args.vm, config, count, making, pmem_window)?;
+        let mut extent = Extent::make(constructor_args.vm, config, making, pmem_window)?;
         if let Some(prefault) = constructor_args.prefault {
             extent.set_prefault(prefault);
         }
-        extent.restored(queues, state.virtio_state.acked_features);
+        extent.restored(state.virtio_state.acked_features);
         Ok(extent)
     }
 }
@@ -113,6 +96,7 @@ mod tests {
     use virtio_extent::CacheType;
 
     use super::*;
+    use crate::devices::virtio::device::VirtioDeviceType;
 
     /// cladefs TASK-141.3: a snapshot's device of another protocol version is refused, naming both.
     #[test]

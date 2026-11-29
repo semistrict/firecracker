@@ -1,29 +1,23 @@
 // Copyright 2026 cladefs authors. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The extent-store device as a virtio device of Firecracker's: cladefs's `virtio_extent::Device`,
-//! its queues and their workers, which serve its requests once the driver activates it, and its
-//! window's shared memory region.
+//! The extent-store device as a virtio device of Firecracker's: cladefs's `virtio_extent::Device`
+//! and its window's shared memory region. The device has no request queues (board 15014): every
+//! guest request goes over the vsock stream directly to the extent daemon.
 
 use std::fmt;
-use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
 use std::sync::Arc;
 
 use event_manager::{EventOps, Events, MutEventSubscriber};
 use virtio_extent::persist::SnapshotError;
-use virtio_extent::Workers;
 use vmm_sys_util::eventfd::EventFd;
 
 use super::window::ExtentVm;
-use super::worker::{ExtentQueue, QueueVector};
-use super::{
-    ConfigInterrupt, PmemWindow, PrefaultGuestMemory, EXTENT_MAX_QUEUES, EXTENT_QUEUE_SIZE,
-};
+use super::{ConfigInterrupt, PmemWindow, PrefaultGuestMemory};
 use crate::devices::virtio::device::{
     ActiveState, DeviceState, VirtioDevice, VirtioDeviceType, VirtioShmRegion,
 };
 use crate::devices::virtio::generated::virtio_config::VIRTIO_F_VERSION_1;
-use crate::devices::virtio::generated::virtio_ring::VIRTIO_RING_F_EVENT_IDX;
 use crate::devices::virtio::queue::Queue;
 use crate::devices::virtio::transport::VirtioInterrupt;
 use crate::devices::virtio::ActivateError;
@@ -38,12 +32,8 @@ use crate::vstate::vm::KvmVm;
 pub enum ExtentError {
     /// {0}
     Device(#[from] virtio_extent::Error),
-    /// Error with EventFd: {0}
-    EventFd(std::io::Error),
     /// {0}
     Protocol(#[from] virtio_extent::protocol::VersionRefused),
-    /// The extent device {0} has {1} request queues: it has one at least, and as many as a VM has vCPUs at most
-    Queues(String, usize),
 }
 
 /// How a device is made: as its VM boots, or restored from a snapshot's state.
@@ -64,12 +54,6 @@ pub struct Extent {
 
     // Transport fields
     device_state: DeviceState,
-    queues: Vec<Queue>,
-    queue_events: Vec<EventFd>,
-
-    /// The workers serving the queues the driver set up, while the device is activated, and not
-    /// paused for a snapshot (`pause_worker`).
-    workers: Option<Workers<ExtentQueue>>,
 }
 
 impl fmt::Debug for Extent {
@@ -84,38 +68,29 @@ impl fmt::Debug for Extent {
 
 impl Extent {
     /// A device as `config` describes, in `vm`, which opens its store, creating it if it doesn't
-    /// exist, in the extent daemon, and maps its DAX window, if it has one, into the guest. cladefs:
-    /// with `queues` request queues, its VM's vCPUs' ([`super::request_queues`], TASK-276).
+    /// exist, in the extent daemon, and maps its DAX window, if it has one, into the guest.
     pub fn new(
         vm: Arc<KvmVm>,
         config: CladefsDeviceConfig,
-        queues: usize,
         pmem_window: Option<PmemWindow>,
     ) -> Result<Self, ExtentError> {
-        Self::make(vm, config, queues, Making::Boot, pmem_window)
+        Self::make(vm, config, Making::Boot, pmem_window)
     }
 
-    /// A device as `config` describes, with `queues` request queues, made as `making` says: its
-    /// store opened, or, restored from a snapshot, forked from the snapshot's copy if it doesn't
-    /// exist; its window in guest memory where the snapshot had it.
+    /// A device as `config` describes, made as `making` says: its store opened, or, restored from
+    /// a snapshot, forked from the snapshot's copy if it doesn't exist; its window in guest memory
+    /// where the snapshot had it.
     pub(super) fn make(
         vm: Arc<KvmVm>,
         config: CladefsDeviceConfig,
-        queues: usize,
         making: Making<'_>,
         pmem_window: Option<PmemWindow>,
     ) -> Result<Self, ExtentError> {
-        if !(1..=EXTENT_MAX_QUEUES).contains(&queues) {
-            return Err(ExtentError::Queues(config.id.clone(), queues));
-        }
-        let count = u16::try_from(queues).expect("the queues are few");
         let window_vm = Arc::new(ExtentVm::new(vm, pmem_window));
         let lost = on_lost(&config.id);
         let device = match making {
-            Making::Boot => virtio_extent::Device::new(config, count, window_vm, lost)?,
-            Making::Restore(state) => {
-                virtio_extent::Device::restore(state, count, window_vm, lost)?
-            }
+            Making::Boot => virtio_extent::Device::new(config, window_vm, lost)?,
+            Making::Restore(state) => virtio_extent::Device::restore(state, window_vm, lost)?,
         };
         let shm_regions = device
             .shm_region()
@@ -126,22 +101,13 @@ impl Extent {
             })
             .into_iter()
             .collect();
-        // cladefs: notifications are suppressed while the device takes the requests queued, and
-        // interrupts while the driver takes the ones done (EVENT_IDX): each costs an exit, which
-        // nested virtualization makes dear (TASK-41).
-        let avail_features =
-            (1u64 << VIRTIO_F_VERSION_1) | (1u64 << VIRTIO_RING_F_EVENT_IDX) | device.features();
+        let avail_features = (1u64 << VIRTIO_F_VERSION_1) | device.features();
         Ok(Self {
             device,
             shm_regions,
             avail_features,
             acked_features: 0,
             device_state: DeviceState::Inactive,
-            queues: (0..queues).map(|_| Queue::new(EXTENT_QUEUE_SIZE)).collect(),
-            queue_events: (0..queues)
-                .map(|_| EventFd::new(libc::EFD_NONBLOCK).map_err(ExtentError::EventFd))
-                .collect::<Result<_, _>>()?,
-            workers: None,
         })
     }
 
@@ -161,67 +127,9 @@ impl Extent {
         self.device.set_prefault(prefault);
     }
 
-    fn stop_worker(&mut self) {
-        if let Some(workers) = self.workers.take() {
-            workers.stop();
-        }
-    }
-
-    /// Stops the workers, once the requests they took are served, and takes back their queues, as
-    /// they left them, for a snapshot: the VM is paused, and the workers start again as it resumes
-    /// (`VirtioDevice::kick`).
-    fn pause_worker(&mut self) {
-        pause(&mut self.workers, &mut self.queues);
-    }
-
-    /// Starts the workers again, if the device is activated and they are paused (`pause_worker`):
-    /// one for each queue the driver set up, notified through a copy of its event, all or none.
-    fn resume_worker(&mut self) -> Result<(), ActivateError> {
-        if self.device.is_cell_released() {
-            return Err(ActivateError::Extent(format!(
-                "extent device {}: its cell is released",
-                self.config().id
-            )));
-        }
-        let DeviceState::Activated(ActiveState { mem, interrupt }) = &self.device_state else {
-            return Ok(());
-        };
-        if self.workers.is_some() {
-            return Ok(());
-        }
-        let mut queues = Vec::new();
-        for (index, queue) in self
-            .queues
-            .iter()
-            .enumerate()
-            .filter(|(_, queue)| queue.ready)
-        {
-            let index = u16::try_from(index).expect("the queues are few");
-            let event = self.queue_events[usize::from(index)]
-                .try_clone()
-                .map_err(|_| ActivateError::EventFd)?;
-            queues.push(virtio_extent::WorkerQueue {
-                index,
-                queue: ExtentQueue::new(queue.clone(), mem.clone()),
-                // SAFETY: The copy's descriptor, which the worker owns from here on.
-                event: unsafe { OwnedFd::from_raw_fd(event.into_raw_fd()) },
-                interrupt: Arc::new(QueueVector {
-                    interrupt: interrupt.clone(),
-                    index,
-                }),
-            });
-        }
-        let workers = self
-            .device
-            .start_workers(queues, "fc_extent_q")
-            .map_err(|err| ActivateError::Extent(format!("starting a worker: {err}")))?;
-        self.workers = Some(workers);
-        Ok(())
-    }
-
     /// Activates the device (`VirtioDevice::activate`), on a thread under the VMM's seccomp filter:
-    /// initializes the queues the driver set up, activates the device, which opens the store anew
-    /// if a reset let it go and makes the DAX window, and starts the workers.
+    /// verifies the driver's features and activates the device, which makes the DAX window and
+    /// registers the configuration change interrupt.
     fn activate_confined(
         &mut self,
         mem: GuestMemoryMmap,
@@ -230,37 +138,24 @@ impl Extent {
         assert!(!self.is_activated());
         virtio_extent::protocol::check_acked(self.avail_features, self.acked_features)
             .map_err(|refused| ActivateError::Extent(refused.to_string()))?;
-        // cladefs: those the driver set up, one per CPU of the guest's, up to the device's.
-        let event_idx = self.acked_features & (1u64 << VIRTIO_RING_F_EVENT_IDX) != 0;
-        for queue in self.queues.iter_mut().filter(|queue| queue.ready) {
-            queue
-                .initialize(&mem)
-                .map_err(ActivateError::QueueMemoryError)?;
-            if event_idx {
-                queue.enable_notif_suppression();
-            }
-        }
         let config_interrupt = Arc::new(ConfigInterrupt(interrupt.clone()));
         self.device
             .activate(self.acked_features, config_interrupt)
             .map_err(|err| ActivateError::Extent(err.to_string()))?;
         self.device_state = DeviceState::Activated(ActiveState { mem, interrupt });
-        self.resume_worker()
+        Ok(())
     }
 
     /// cladefs: takes a snapshot of the device's store, for a snapshot of the VM, paused
     /// (TASK-39.1): with `SnapshotMode::Versioned`, requires the guest's filesystem to be frozen
     /// and makes a version of the store's cell; with `SnapshotMode::Migration`, checks quiescence
     /// and records the window's mappings without freezing or versioning, for a cell handed over by
-    /// `HandOverCell`. No request is in progress meanwhile, which could change the window: the
-    /// workers stop.
+    /// `HandOverCell`.
     pub fn take_snapshot(
         &mut self,
         mode: virtio_extent::SnapshotMode,
     ) -> Result<(), SnapshotError> {
-        let (workers, queues) = (&mut self.workers, &mut self.queues);
-        self.device
-            .take_snapshot_with(mode, || pause(workers, queues))
+        self.device.take_snapshot_with(mode)
     }
 
     /// cladefs: whether the device's cell has been released via [`Extent::release_cell`].
@@ -271,8 +166,7 @@ impl Extent {
     /// cladefs: closes the device's cell in the extent daemon on a paused VM so `HandOverCell`
     /// can take exclusive ownership without killing the VM process.
     pub fn release_cell(&mut self) -> Result<(), virtio_extent::ReleaseError> {
-        let (workers, queues) = (&mut self.workers, &mut self.queues);
-        self.device.release_cell(|| pause(workers, queues))
+        self.device.release_cell()
     }
 
     /// cladefs: reopens the device's cell after [`Extent::release_cell`] (e.g. when live migration
@@ -292,9 +186,8 @@ impl Extent {
         self.device.snapshot()
     }
 
-    /// The device as restored from a snapshot: its queues and features as they were.
-    pub(super) fn restored(&mut self, queues: Vec<Queue>, acked_features: u64) {
-        self.queues = queues;
+    /// The device as restored from a snapshot: its features as they were.
+    pub(super) fn restored(&mut self, acked_features: u64) {
         self.acked_features = acked_features;
     }
 }
@@ -310,20 +203,6 @@ fn on_lost(id: &str) -> virtio_extent::OnLost {
         #[allow(clippy::exit)]
         std::process::exit(crate::FcExitCode::CladefsdLost as i32);
     })
-}
-
-/// Stops `workers`, once the requests they took are served, and takes back their queues into
-/// `queues`, as they left them.
-fn pause(workers: &mut Option<Workers<ExtentQueue>>, queues: &mut [Queue]) {
-    for (index, queue) in workers.take().map(Workers::stop).unwrap_or_default() {
-        queues[usize::from(index)] = queue.queue;
-    }
-}
-
-impl Drop for Extent {
-    fn drop(&mut self) {
-        self.stop_worker();
-    }
 }
 
 impl VirtioDevice for Extent {
@@ -346,15 +225,15 @@ impl VirtioDevice for Extent {
     }
 
     fn queues(&self) -> &[Queue] {
-        &self.queues
+        &[]
     }
 
     fn queues_mut(&mut self) -> &mut [Queue] {
-        &mut self.queues
+        &mut []
     }
 
     fn queue_events(&self) -> &[EventFd] {
-        &self.queue_events
+        &[]
     }
 
     fn interrupt_trigger(&self) -> &dyn VirtioInterrupt {
@@ -366,8 +245,8 @@ impl VirtioDevice for Extent {
     }
 
     fn config_as_bytes(&self) -> &[u8] {
-        // Live fields (capacity, asked, committed, stats_asked) are assembled on demand in
-        // `read_config`; the extent device runs over virtio-PCI alone (not Nitro Enclave).
+        // Live fields (capacity, asked, stats_asked) are assembled on demand in `read_config`;
+        // the extent device runs over virtio-PCI alone (not Nitro Enclave).
         &[]
     }
 
@@ -404,43 +283,15 @@ impl VirtioDevice for Extent {
         self.device_state.is_activated()
     }
 
-    // cladefs: the queues the driver set up alone: the others it never made ready.
-    fn mark_queue_memory_dirty(
-        &mut self,
-        mem: &GuestMemoryMmap,
-    ) -> Result<(), crate::devices::virtio::queue::QueueError> {
-        for queue in self.queues.iter_mut().filter(|queue| queue.ready) {
-            queue.initialize(mem)?;
-        }
-        Ok(())
-    }
-
-    // cladefs: the worker starts again as the VM resumes after a snapshot (`pause_worker`), and
-    // takes the requests queued meanwhile.
-    fn kick(&mut self) {
-        if let Err(err) = self.resume_worker() {
-            error!("extent device {}: {err}", self.config().id);
-        }
-        if self.is_activated() {
-            self.notify_queue_events();
-        }
-    }
-
-    // cladefs: the queue as the worker left it, which no request changes: the VM is paused.
-    fn prepare_save(&mut self) {
-        self.pause_worker();
-    }
-
     fn deactivate(&mut self) {
         self.device_state = DeviceState::Inactive;
     }
 
-    // cladefs: the worker stops, and the device is as before the driver activated it.
+    // cladefs: the device is as before the driver activated it.
     fn _reset(&mut self) -> bool {
         // cladefs: as activation, on a thread under the VMM's seccomp filter, rather than the vCPU's
         // whose MMIO write resets the device (TASK-50.1).
         let reset = cladefs::thread::run("fc_extent_reset", || {
-            self.stop_worker();
             self.device.reset();
         });
         match reset {
@@ -456,7 +307,7 @@ impl VirtioDevice for Extent {
     }
 }
 
-/// The device's events are the worker's own: the event manager has none to process.
+/// The device has no request queues: the event manager has no queue events to process.
 impl MutEventSubscriber for Extent {
     fn init(&mut self, _ops: &mut EventOps) {}
 
@@ -471,8 +322,7 @@ mod tests {
     /// offers is refused, naming them, as the crate's check says.
     #[test]
     fn drivers_take_every_feature_offered() {
-        let offered =
-            (1u64 << VIRTIO_F_VERSION_1) | (1u64 << VIRTIO_RING_F_EVENT_IDX) | (1 << 4) | 1;
+        let offered = (1u64 << VIRTIO_F_VERSION_1) | (1 << 4) | 1;
         let refused = virtio_extent::protocol::check_acked(offered, offered & !(1 << 4))
             .map_err(|refused| ActivateError::Extent(refused.to_string()))
             .unwrap_err()
@@ -480,7 +330,7 @@ mod tests {
         assert_eq!(
             refused,
             format!(
-                "Extent device: the driver took features 0x120000001 of the 0x120000011 offered, \
+                "Extent device: the driver took features 0x100000001 of the 0x100000011 offered, \
                  where a driver of protocol version {} takes every one: it is of another",
                 virtio_extent::protocol::VIRTIO_EXTENT_VERSION,
             )

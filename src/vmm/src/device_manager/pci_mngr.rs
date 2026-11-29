@@ -716,7 +716,6 @@ impl<'a> Persist<'a> for PciDevices {
             for extent_state in &state.extent_devices {
                 let device = Arc::new(Mutex::new(Extent::restore(
                     ExtentConstructorArgs {
-                        mem,
                         vm: constructor_args.vm.clone(),
                         prefault: prefault.clone(),
                         pmem_window: pmem_windows
