@@ -36,46 +36,6 @@ pub enum MemBackendType {
     /// Guest memory is made of the mappings a separate process lists, which it serves through
     /// UFFD, and persists itself when a snapshot is made (`memory_backend`).
     Mappings,
-    /// cladefs: guest memory is a memory cell of the snapshot's cell, its store the backend's
-    /// path, served by the extent daemon (TASK-456.3): its pages shared with every VM restored
-    /// from the same snapshot on the host, a page the guest stores to a private copy of its own.
-    /// `memory_cell` says where the snapshot's memory is and which daemon serves it.
-    #[cfg(feature = "cladefs")]
-    Cell,
-}
-
-/// cladefs: writes a VM's guest memory straight into its memory cell during `/snapshot/create`
-/// (TASK-456.4), instead of writing a local memory file: a freshly booted VM's (board 14415) as a
-/// restored VM's (`MemBackendType::Cell`), whose memory is the cell's window. Firecracker writes
-/// only the window's private pages into it, commits, reclaims them back to the newly committed
-/// extents, and makes a version; or, of an ephemeral memory cell, checkpoints it in place. A VM
-/// restored from a `File` or `Uffd` backend has no memory cell, and snapshots to `mem_file_path`.
-#[cfg(feature = "cladefs")]
-#[derive(Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CreateMemoryCellConfig {
-    /// Whether the VM's memory cell is a host-local ephemeral one, as a check: `true` on a
-    /// bucket-backed memory cell is refused. The memory cell's kind is the boot's (`memory-cell`)
-    /// or the restore's choice.
-    #[serde(default)]
-    pub ephemeral: bool,
-}
-
-/// cladefs: the memory cell created or checkpointed by `/snapshot/create` with `memory_cell`
-/// (TASK-456.4), returned as the HTTP 200 JSON body so callers can pass it to `/snapshot/load`.
-#[cfg(feature = "cladefs")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MemoryCellSnapshot {
-    /// The memory cell's tenant.
-    pub tenant: u64,
-    /// The memory cell, by its ID.
-    pub cell: u64,
-    /// The version of the memory cell created by this snapshot (0 for host-local ephemeral
-    /// memory cells).
-    pub version: u64,
-    /// True when the memory cell is a host-local ephemeral cell (zero bucket uploads).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub ephemeral: bool,
 }
 
 /// Stores the configuration that will be used for creating a snapshot.
@@ -89,18 +49,13 @@ pub struct CreateSnapshotParams {
     /// Path to the file that will contain the microVM state.
     pub snapshot_path: PathBuf,
     /// Path to the file that will contain the guest memory: required, unless a `Mappings` memory
-    /// backend persists guest memory itself. Mutually exclusive with cladefs's `memory_cell`.
+    /// backend persists guest memory itself.
     #[serde(default)]
     pub mem_file_path: Option<PathBuf>,
     /// Whether to fsync the snapshot state and guest memory files.
     /// Activated virtio-block devices are always fsync'd, independently of this.
     #[serde(default = "default_sync_snapshot_files")]
     pub sync_snapshot_files: bool,
-    /// cladefs: write guest memory straight into a memory cell instead of `mem_file_path`
-    /// (TASK-456.4). Mutually exclusive with `mem_file_path`.
-    #[cfg(feature = "cladefs")]
-    #[serde(default)]
-    pub memory_cell: Option<CreateMemoryCellConfig>,
     /// cladefs: snapshot for live migration — records extent-store device state without requiring
     /// a guest filesystem freeze and without making a cell version. Restoring opens the
     /// handed-over cell directly instead of forking from a version.
@@ -145,36 +100,6 @@ pub struct CladefsOverride {
     /// snapshot never holds it, as the path is each VM's own.
     #[serde(default)]
     pub stream: Option<crate::vmm_config::cladefs::CladefsStreamConfig>,
-}
-
-/// cladefs: the memory cell a VM restored with `Cell` memory takes its memory from: either a
-/// bucket-backed cell forked from `(tenant, cell, version)` if it doesn't exist, or (when
-/// `ephemeral` is true) an existing host-local ephemeral memory cell reopened in place (`version`
-/// must be 0; `tenant`/`cell` optional to verify identity).
-#[cfg(feature = "cladefs")]
-#[derive(Debug, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct MemoryCellConfig {
-    /// The snapshot's memory cell's tenant (optional when `ephemeral` is true and `cell` is 0).
-    #[serde(default)]
-    pub tenant: u64,
-    /// The memory cell, by its ID (optional when `ephemeral` is true).
-    #[serde(default)]
-    pub cell: u64,
-    /// The version of the memory cell the snapshot holds (must be 0 when `ephemeral` is true).
-    #[serde(default)]
-    pub version: u64,
-    /// The extent daemon's socket.
-    pub cladefsd_socket: PathBuf,
-    /// When true, reopen an existing host-local ephemeral memory cell in place without bucket I/O.
-    #[serde(default)]
-    pub ephemeral: bool,
-    /// Additional sparse memory diff files (as produced by `snapshot_type: "Diff"`) to layer on
-    /// top of the forked memory cell in order (oldest to newest) before mapping guest memory.
-    /// Pages written in later files override earlier ones and the base version; holes keep the
-    /// base memory cell's pages shared.
-    #[serde(default)]
-    pub diff_files: Vec<PathBuf>,
 }
 
 /// Allows for changing the host UDS of the vsock backend during snapshot restore
@@ -231,9 +156,6 @@ pub struct LoadSnapshotParams {
     /// cladefs: the extent-store devices whose stores to override on load.
     #[cfg(feature = "cladefs")]
     pub cladefs_overrides: Vec<CladefsOverride>,
-    /// cladefs: with a `Cell` memory backend, the memory cell it takes its memory from.
-    #[cfg(feature = "cladefs")]
-    pub memory_cell: Option<MemoryCellConfig>,
     /// [x86_64 only] When set to true, passes `KVM_CLOCK_REALTIME` to `KVM_SET_CLOCK` on restore,
     /// advancing kvmclock by the wall-clock time elapsed since the snapshot was taken. When false
     /// (default), kvmclock resumes from where it was at snapshot time.
@@ -276,10 +198,6 @@ pub struct LoadSnapshotConfig {
     #[cfg(feature = "cladefs")]
     #[serde(default)]
     pub cladefs_overrides: Vec<CladefsOverride>,
-    /// cladefs: with a `Cell` memory backend, the memory cell it takes its memory from.
-    #[cfg(feature = "cladefs")]
-    #[serde(default)]
-    pub memory_cell: Option<MemoryCellConfig>,
     /// [x86_64 only] When set to true, passes `KVM_CLOCK_REALTIME` to `KVM_SET_CLOCK` on restore.
     #[serde(default)]
     pub clock_realtime: bool,

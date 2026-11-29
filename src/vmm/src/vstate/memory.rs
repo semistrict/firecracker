@@ -328,12 +328,7 @@ unsafe impl Sync for RawGuestRegionMmap {}
 pub struct GuestRegionMmap {
     /// Held for its `Drop` impl which unmaps the guest memory region, once every holder of a
     /// [`GuestMapping`] of it is done too.
-    #[cfg(not(feature = "cladefs"))]
     _region: Arc<RawGuestRegionMmap>,
-    /// Held for its `Drop` impl which unmaps the guest memory region; `None` for memory-cell
-    /// regions carved from `cladefs_memory`'s single reservation, which owns the mapping.
-    #[cfg(feature = "cladefs")]
-    _region: Option<Arc<RawGuestRegionMmap>>,
     proxy: vm_memory::GuestRegionMmap<Option<AtomicBitmap>>,
 }
 
@@ -398,35 +393,15 @@ impl GuestRegionMmap {
         assert!(region.mmap_size >= mmap_region.size());
 
         Ok(GuestRegionMmap {
-            #[cfg(not(feature = "cladefs"))]
             _region: Arc::new(region),
-            #[cfg(feature = "cladefs")]
-            _region: Some(Arc::new(region)),
             proxy: vm_memory::GuestRegionMmap::new(mmap_region, guest_base)
                 .ok_or(MemoryError::VmMemoryError)?,
         })
     }
 
-    /// A hold on the region's host mapping ([`GuestMapping`]); none of a region whose mapping is
-    /// another's (cladefs's memory cell regions).
-    pub(crate) fn mapping(&self) -> Option<GuestMapping> {
-        #[cfg(not(feature = "cladefs"))]
-        return Some(GuestMapping(Arc::clone(&self._region)));
-        #[cfg(feature = "cladefs")]
-        return self
-            ._region
-            .as_ref()
-            .map(|region| GuestMapping(Arc::clone(region)));
-    }
-
-    /// cladefs: wraps a `vm_memory::GuestRegionMmap` carved from `cladefs_memory`'s single
-    /// reservation, which owns and unmaps the mapping on drop.
-    #[cfg(feature = "cladefs")]
-    pub(crate) fn from_unowned(proxy: vm_memory::GuestRegionMmap<Option<AtomicBitmap>>) -> Self {
-        GuestRegionMmap {
-            _region: None,
-            proxy,
-        }
+    /// A hold on the region's host mapping ([`GuestMapping`]).
+    pub(crate) fn mapping(&self) -> GuestMapping {
+        GuestMapping(Arc::clone(&self._region))
     }
 }
 
@@ -778,24 +753,6 @@ impl GuestRegionMmapExt {
             return Err(GuestMemoryError::InvalidGuestAddress(
                 self.start_addr().unchecked_add(caddr.raw_value()),
             ));
-        }
-
-        // cladefs: memory restored from a memory cell is reclaimed through its window, which ends
-        // its private pages there, their memory emptied: the madvise below frees nothing of it,
-        // the private pages' memory object keeping them (board 8497).
-        #[cfg(feature = "cladefs")]
-        {
-            let phys_address = self.get_host_address(caddr)?;
-            if let Some(reclaimed) = crate::cladefs_memory::reclaim(phys_address, len) {
-                return reclaimed.map_err(|err| {
-                    error!(
-                        "discard_range: reclaiming memory cell memory failed: {:#}",
-                        err
-                    );
-                    let errno = err.errno().map_or(libc::EIO, cladefs::Errno::raw);
-                    GuestMemoryError::IOError(std::io::Error::from_raw_os_error(errno))
-                });
-            }
         }
 
         match (self.inner.file_offset(), self.inner.flags()) {

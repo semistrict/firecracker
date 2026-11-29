@@ -379,6 +379,26 @@
             },
             {
                 "syscall": "mmap",
+                "comment": "Used by the Mappings memory backend to stage a handler's file range before atomic mremap into guest memory",
+                "args": [
+                    {
+                        "index": 3,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 16386,
+                        "comment": "libc::MAP_PRIVATE | libc::MAP_NORESERVE"
+                    },
+                    {
+                        "index": 2,
+                        "type": "dword",
+                        "op": {"masked_eq": 4},
+                        "val": 0,
+                        "comment": "Ensure PROT_EXEC is not set"
+                    }
+                ]
+            },
+            {
+                "syscall": "mmap",
                 "comment": "Used by the Mappings memory backend to map a handler's file range over guest memory, inaccessible until registered with the userfaultfd",
                 "args": [
                     {

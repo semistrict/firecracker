@@ -15,7 +15,7 @@ use super::request::actions::parse_put_actions;
 use super::request::balloon::{parse_get_balloon, parse_patch_balloon, parse_put_balloon};
 use super::request::boot_source::parse_put_boot_source;
 #[cfg(feature = "cladefs")]
-use super::request::cladefs::{parse_patch_cladefs, parse_put_cladefs, parse_put_memory_cell};
+use super::request::cladefs::{parse_patch_cladefs, parse_put_cladefs};
 use super::request::cpu_configuration::parse_put_cpu_config;
 use super::request::drive::{parse_patch_drive, parse_put_drive};
 use super::request::enclave::{parse_get_enclave, parse_put_enclave};
@@ -109,8 +109,6 @@ impl TryFrom<&Request> for ParsedRequest {
             (Method::Put, "pmem", Some(body)) => parse_put_pmem(body, path_tokens.next()),
             #[cfg(feature = "cladefs")]
             (Method::Put, "cladefs", Some(body)) => parse_put_cladefs(body, path_tokens.next()),
-            #[cfg(feature = "cladefs")]
-            (Method::Put, "memory-cell", Some(body)) => parse_put_memory_cell(body),
             (Method::Put, "memory-backend", Some(body)) => parse_put_memory_backend(body),
             (Method::Put, "logger", Some(body)) => parse_put_logger(body),
             (Method::Put, "serial", Some(body)) => parse_put_serial(body),
@@ -226,8 +224,6 @@ impl ParsedRequest {
                     &serde_json::json!({ "firecracker_version": version.as_str() }),
                 ),
                 VmmData::FullVmConfig(config) => Self::success_response_with_data(config),
-                #[cfg(feature = "cladefs")]
-                VmmData::MemoryCellSnapshot(snapshot) => Self::success_response_with_data(snapshot),
                 VmmData::MemoryBackendPersisted(result) => Self::success_response_with_data(result),
             },
             Err(vmm_action_error) => {
@@ -651,10 +647,6 @@ pub mod tests {
                     &serde_json::json!({ "firecracker_version": version.as_str() }).to_string(),
                     200,
                 ),
-                #[cfg(feature = "cladefs")]
-                VmmData::MemoryCellSnapshot(snapshot) => {
-                    http_response(&serde_json::to_string(snapshot).unwrap(), 200)
-                }
                 VmmData::MemoryBackendPersisted(result) => {
                     http_response(&serde_json::to_string(result).unwrap(), 200)
                 }
@@ -663,26 +655,6 @@ pub mod tests {
             response.write_all(&mut buf).unwrap();
             assert_eq!(buf.into_inner(), expected_response.as_bytes());
         };
-
-        #[cfg(feature = "cladefs")]
-        {
-            verify_ok_response_with(VmmData::MemoryCellSnapshot(
-                vmm::vmm_config::snapshot::MemoryCellSnapshot {
-                    tenant: 1,
-                    cell: 2,
-                    version: 3,
-                    ephemeral: false,
-                },
-            ));
-            verify_ok_response_with(VmmData::MemoryCellSnapshot(
-                vmm::vmm_config::snapshot::MemoryCellSnapshot {
-                    tenant: 1,
-                    cell: 2,
-                    version: 0,
-                    ephemeral: true,
-                },
-            ));
-        }
 
         verify_ok_response_with(VmmData::BalloonConfig(BalloonDeviceConfig::default()));
         verify_ok_response_with(VmmData::BalloonStats(BalloonStats {

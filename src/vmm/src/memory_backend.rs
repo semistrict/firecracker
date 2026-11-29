@@ -56,6 +56,14 @@ use std::sync::{Arc, Mutex, Weak};
 use libc::iovec;
 use serde::{Deserialize, Serialize};
 use userfaultfd::{FeatureFlags, RegisterMode, Uffd, UffdBuilder};
+use vmm_sys_util::epoll::{ControlOperation, Epoll, EpollEvent, EventSet};
+use vmm_sys_util::eventfd::EventFd;
+use vmm_sys_util::sock_ctrl_msg::ScmSocket;
+
+use crate::FcExitCode;
+use crate::logger::error;
+use crate::persist::GuestRegionUffdMapping;
+use crate::seccomp::{BpfProgram, apply_filter};
 
 /// `UFFD_FEATURE_WP_HUGETLBFS_SHMEM` (Linux 5.19): write-protection on shmem/memfd ranges.
 const UFFD_FEATURE_WP_HUGETLBFS_SHMEM: u64 = 1 << 12;
@@ -79,12 +87,6 @@ struct UffdioWriteProtect {
     len: u64,
     mode: u64,
 }
-use vmm_sys_util::sock_ctrl_msg::ScmSocket;
-
-use crate::FcExitCode;
-use crate::logger::error;
-use crate::persist::GuestRegionUffdMapping;
-use crate::seccomp::{BpfProgram, apply_filter};
 
 /// The most bytes a frame's JSON may have.
 const MAX_FRAME: usize = 64 << 20;
@@ -293,6 +295,14 @@ pub struct MemoryBackend {
     /// Each region's lazy entries, by index: what of guest memory may be remapped while the guest
     /// runs.
     lazy: Mutex<Vec<LazyRanges>>,
+    /// Wakes the socket-loss watcher on clean drop of `MemoryBackend`.
+    stop_watch: Arc<EventFd>,
+}
+
+impl Drop for MemoryBackend {
+    fn drop(&mut self) {
+        let _ = self.stop_watch.write(1);
+    }
 }
 
 impl MemoryBackend {
@@ -307,20 +317,25 @@ impl MemoryBackend {
     ) -> Result<Arc<Self>, MemoryBackendError> {
         let stream = UnixStream::connect(path).map_err(MemoryBackendError::Connect)?;
         // Kernel faults included (KVM's), which `/dev/userfaultfd` gives an unprivileged process.
-        // No events: a remove event would block the VMM thread in `madvise` until the handler read
-        // it. cladefs board 14870: a VM with windows tracks their writes via synchronous uffd-wp
+        // `EVENT_REMAP` lets `apply` swap registered VMAs atomically via `mremap(MREMAP_FIXED)`
+        // while the guest runs without losing `vm_userfaultfd_ctx` or exposing a `PROT_NONE`
+        // window to concurrent VMM/virtio threads (board 14631). No `EVENT_REMOVE`: that would
+        // block the VMM thread in `madvise` until the handler read it.
+        // cladefs board 14870: a VM with windows tracks their writes via synchronous uffd-wp
         // (shmem + unpopulated markers, Linux 5.19+), so disk commits stay O(dirty pages).
-        let mut builder = UffdBuilder::new();
-        builder
+        let mut features = FeatureFlags::EVENT_REMAP;
+        if regions.iter().any(|(region, _)| !region.guest_memory) {
+            features |= FeatureFlags::from_bits_retain(
+                UFFD_FEATURE_WP_HUGETLBFS_SHMEM | UFFD_FEATURE_WP_UNPOPULATED,
+            );
+        }
+        let uffd = UffdBuilder::new()
+            .require_features(features)
             .close_on_exec(true)
             .non_blocking(true)
-            .user_mode_only(false);
-        if regions.iter().any(|(region, _)| !region.guest_memory) {
-            builder.require_features(FeatureFlags::from_bits_retain(
-                UFFD_FEATURE_WP_HUGETLBFS_SHMEM | UFFD_FEATURE_WP_UNPOPULATED,
-            ));
-        }
-        let uffd = builder.create().map_err(MemoryBackendError::Uffd)?;
+            .user_mode_only(false)
+            .create()
+            .map_err(MemoryBackendError::Uffd)?;
         let (described, regions): (Vec<_>, Vec<_>) =
             regions.into_iter().map(|(r, m)| (m, r)).unzip();
         send_frame(
@@ -330,12 +345,34 @@ impl MemoryBackend {
         )?;
         let (persisted_tx, persisted) = mpsc::channel();
         let lazy = Mutex::new(regions.iter().map(|_| LazyRanges::default()).collect());
+        let stop_watch =
+            Arc::new(EventFd::new(libc::EFD_NONBLOCK).map_err(MemoryBackendError::Io)?);
+        let watch_stream = stream.try_clone().map_err(MemoryBackendError::Io)?;
+        let watch_epoll = Epoll::new().map_err(MemoryBackendError::Io)?;
+        // `EventSet::empty()` ignores `EPOLLIN` (never racing with `Reader`'s reads) while Linux
+        // still delivers `EPOLLHUP | EPOLLERR` immediately if the backend closes the socket
+        // (including while `Reader` is blocked inside `mremap` awaiting `UFFD_EVENT_REMAP`).
+        watch_epoll
+            .ctl(
+                ControlOperation::Add,
+                watch_stream.as_raw_fd(),
+                EpollEvent::new(EventSet::empty(), WATCH_STREAM),
+            )
+            .map_err(MemoryBackendError::Io)?;
+        watch_epoll
+            .ctl(
+                ControlOperation::Add,
+                stop_watch.as_raw_fd(),
+                EpollEvent::new(EventSet::IN, WATCH_STOP),
+            )
+            .map_err(MemoryBackendError::Io)?;
         let backend = Arc::new(Self {
             writer: Mutex::new(stream.try_clone().map_err(MemoryBackendError::Io)?),
             regions,
             persisted: Mutex::new(persisted),
             persisting: Mutex::new(true),
             lazy,
+            stop_watch: Arc::clone(&stop_watch),
         });
         let mut reader = Reader {
             backend: Arc::downgrade(&backend),
@@ -349,6 +386,21 @@ impl MemoryBackend {
             unexpected => return Err(MemoryBackendError::Unexpected(unexpected)),
         }
         *backend.persisting.lock().expect("Poisoned lock") = false;
+        let watch_filter = Arc::clone(&filter);
+        let watch_backend = Arc::downgrade(&backend);
+        std::thread::Builder::new()
+            .name("fc_mem_watch".into())
+            .spawn(move || {
+                if let Err(err) = apply_filter(&watch_filter) {
+                    error!("Memory backend watcher: installing seccomp filter: {err}");
+                    std::process::exit(FcExitCode::BadSyscall as i32);
+                }
+                watch_backend_loss(watch_epoll, watch_stream, stop_watch, watch_backend, || {
+                    error!("Memory backend socket closed while VM is live; exiting");
+                    std::process::exit(FcExitCode::MemoryBackendLost as i32);
+                });
+            })
+            .map_err(MemoryBackendError::Io)?;
         std::thread::Builder::new()
             .name("fc_memory_backend".into())
             .spawn(move || {
@@ -425,6 +477,57 @@ impl MemoryBackend {
     }
 }
 
+const WATCH_STREAM: u64 = 1;
+const WATCH_STOP: u64 = 2;
+
+/// Watches `stream` for peer hangup (`EPOLLHUP`/`EPOLLERR`) independently of `Reader`, so that if
+/// the backend process exits while `Reader` is blocked inside `mremap` awaiting `UFFD_EVENT_REMAP`,
+/// Firecracker still detects backend loss and invokes `on_loss` instead of stranding the VM
+/// (hotbed review 254 finding 1374).
+fn watch_backend_loss<T, F: FnOnce()>(
+    epoll: Epoll,
+    stream: UnixStream,
+    _stop: Arc<EventFd>,
+    alive: Weak<T>,
+    on_loss: F,
+) {
+    let mut events = [EpollEvent::default(); 2];
+    loop {
+        let n = match epoll.wait(-1, &mut events) {
+            Ok(n) => n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return,
+        };
+        if events[..n].iter().any(|ev| ev.data() == WATCH_STOP) {
+            return;
+        }
+        if events[..n].iter().any(|ev| ev.data() == WATCH_STREAM) {
+            // Give `Reader` a brief grace window to handle normal EOF or clean VM teardown.
+            let _ = epoll.ctl(
+                ControlOperation::Delete,
+                stream.as_raw_fd(),
+                EpollEvent::default(),
+            );
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
+            while let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) {
+                let ms = i32::try_from(left.as_millis()).unwrap_or(i32::MAX).max(1);
+                match epoll.wait(ms, &mut events) {
+                    Ok(0) => break,
+                    Ok(m) if events[..m].iter().any(|ev| ev.data() == WATCH_STOP) => return,
+                    Ok(_) => {}
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            if alive.strong_count() == 0 {
+                return;
+            }
+            on_loss();
+            return;
+        }
+    }
+}
+
 /// The thread reading the handler's messages.
 #[derive(Debug)]
 struct Reader {
@@ -459,7 +562,9 @@ impl Reader {
                         Ok((r, lazy))
                     }) {
                     Ok((r, lazy)) => {
-                        apply(&self.uffd, r, &entries, &fds)?;
+                        let atomic =
+                            r.guest_memory && !*backend.persisting.lock().expect("Poisoned lock");
+                        apply(&self.uffd, r, &entries, &fds, atomic)?;
                         for entry in &entries {
                             let (offset, len) = entry.range();
                             match entry {
@@ -499,17 +604,33 @@ impl Reader {
     }
 }
 
-/// Applies `entries` over region `r`, checked: each mapped inaccessible, registered if of a file,
-/// then made accessible.
+/// Applies `entries` over region `r`, checked.
+///
+/// When `atomic` is false (handshake or persist, while no vCPU or VMM thread accesses guest RAM),
+/// each entry is mapped `PROT_NONE`, registered with `uffd` if needed, then `mprotect`'d
+/// `PROT_READ | PROT_WRITE`.
+///
+/// When `atomic` is true (while the guest and VMM device threads are running), a `PROT_NONE`
+/// window on `mmap(MAP_FIXED)` would wake threads sleeping in `handle_userfault` (e.g., the main
+/// VMM thread reading virtio rings) and kill them with `SIGSEGV (SEGV_ACCERR)`. Instead:
+/// - `Entry::Zeros` is mapped directly `PROT_READ | PROT_WRITE` with `MAP_FIXED`, replacing any
+///   `Lazy` VMA under one `mmap_write_lock`.
+/// - `Entry::File` and `Entry::Lazy` are staged `PROT_READ | PROT_WRITE` at a private temporary
+///   address, registered with `uffd`, and atomically swapped into `addr` via
+///   `mremap(MREMAP_MAYMOVE | MREMAP_FIXED)` (which preserves `vm_userfaultfd_ctx` under
+///   `UFFD_FEATURE_EVENT_REMAP`), so neither `PROT_NONE` nor an unregistered VMA is ever visible
+///   at `addr`.
 fn apply(
     uffd: &Uffd,
     r: &Region,
     entries: &[Entry],
     fds: &[File],
+    atomic: bool,
 ) -> Result<(), MemoryBackendError> {
     for entry in entries {
         let (offset, len) = entry.range();
         let addr = r.host_addr + offset;
+        let len_usize = usize::try_from(len).expect("checked against the region");
         let (fd, file_offset, flags) = match *entry {
             Entry::File {
                 fd, file_offset, ..
@@ -520,25 +641,6 @@ fn apply(
         };
         let file_offset = libc::off_t::try_from(file_offset)
             .map_err(|_| MemoryBackendError::Apply(io::ErrorKind::InvalidInput.into()))?;
-        // SAFETY: Replaces a range of the region's own reservation, which nothing in Firecracker
-        // holds a reference into but as guest memory, whose contents the handler decides.
-        let mapped = unsafe {
-            libc::mmap(
-                addr as *mut libc::c_void,
-                usize::try_from(len).expect("checked against the region"),
-                libc::PROT_NONE,
-                flags | libc::MAP_FIXED | libc::MAP_NORESERVE,
-                fd,
-                file_offset,
-            )
-        };
-        if mapped == libc::MAP_FAILED {
-            return Err(MemoryBackendError::Apply(io::Error::last_os_error()));
-        }
-        if matches!(entry, Entry::None { .. }) {
-            continue;
-        }
-        let len = usize::try_from(len).expect("checked against the region");
         // Minor faults are of a file's pages alone: anonymous memory takes missing ones.
         // cladefs board 14870: a window's pages under write protection too (synchronous uffd-wp),
         // its zeros' included, armed while still PROT_NONE so no vCPU can write an unpopulated
@@ -554,14 +656,59 @@ fn apply(
             Entry::Zeros { .. } => Some(tracked).filter(|mode| !mode.is_empty()),
             Entry::None { .. } => None,
         };
+        if atomic {
+            if let Some(mode) = mode {
+                apply_atomic_uffd(uffd, addr, len_usize, fd, file_offset, flags, mode)?;
+                continue;
+            }
+            let prot = if matches!(entry, Entry::None { .. }) {
+                libc::PROT_NONE
+            } else {
+                libc::PROT_READ | libc::PROT_WRITE
+            };
+            // SAFETY: Replaces a range of the region's own reservation atomically under one
+            // `mmap_write_lock`.
+            let mapped = unsafe {
+                libc::mmap(
+                    addr as *mut libc::c_void,
+                    len_usize,
+                    prot,
+                    flags | libc::MAP_FIXED | libc::MAP_NORESERVE,
+                    fd,
+                    file_offset,
+                )
+            };
+            if mapped == libc::MAP_FAILED {
+                return Err(MemoryBackendError::Apply(io::Error::last_os_error()));
+            }
+            continue;
+        }
+        // SAFETY: Replaces a range of the region's own reservation, which nothing in Firecracker
+        // holds a reference into but as guest memory, whose contents the handler decides.
+        let mapped = unsafe {
+            libc::mmap(
+                addr as *mut libc::c_void,
+                len_usize,
+                libc::PROT_NONE,
+                flags | libc::MAP_FIXED | libc::MAP_NORESERVE,
+                fd,
+                file_offset,
+            )
+        };
+        if mapped == libc::MAP_FAILED {
+            return Err(MemoryBackendError::Apply(io::Error::last_os_error()));
+        }
+        if matches!(entry, Entry::None { .. }) {
+            continue;
+        }
         if let Some(mode) = mode {
-            uffd.register_with_mode(addr as *mut libc::c_void, len, mode)
+            uffd.register_with_mode(addr as *mut libc::c_void, len_usize, mode)
                 .map_err(MemoryBackendError::Register)?;
         }
         if !r.guest_memory && matches!(entry, Entry::Zeros { .. }) {
             let mut wp = UffdioWriteProtect {
                 start: addr,
-                len: len as u64,
+                len,
                 mode: UFFDIO_WRITEPROTECT_MODE_WP,
             };
             // SAFETY: UFFDIO_WRITEPROTECT on the range just registered for WP, while still
@@ -574,13 +721,65 @@ fn apply(
         if unsafe {
             libc::mprotect(
                 addr as *mut libc::c_void,
-                len,
+                len_usize,
                 libc::PROT_READ | libc::PROT_WRITE,
             )
         } != 0
         {
             return Err(MemoryBackendError::Apply(io::Error::last_os_error()));
         }
+    }
+    Ok(())
+}
+
+/// Stages a `uffd`-registered mapping at a private temporary address and atomically swaps it over
+/// `[addr, addr + len)` via `mremap(MREMAP_MAYMOVE | MREMAP_FIXED)`.
+fn apply_atomic_uffd(
+    uffd: &Uffd,
+    addr: u64,
+    len: usize,
+    fd: RawFd,
+    file_offset: libc::off_t,
+    flags: libc::c_int,
+    mode: RegisterMode,
+) -> Result<(), MemoryBackendError> {
+    // SAFETY: Maps a private staging range at a kernel-chosen address unreachable by any other
+    // thread.
+    let tmp = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            flags | libc::MAP_NORESERVE,
+            fd,
+            file_offset,
+        )
+    };
+    if tmp == libc::MAP_FAILED {
+        return Err(MemoryBackendError::Apply(io::Error::last_os_error()));
+    }
+    if let Err(err) = uffd.register_with_mode(tmp, len, mode) {
+        // SAFETY: `tmp` was just mapped with length `len`.
+        unsafe { libc::munmap(tmp, len) };
+        return Err(MemoryBackendError::Register(err));
+    }
+    // SAFETY: `tmp` is a private registered VMA of `len` bytes; `addr` is within this region's
+    // reservation. `MREMAP_MAYMOVE | MREMAP_FIXED` atomically replaces `[addr, addr + len)`
+    // while preserving `vm_userfaultfd_ctx` (`UFFD_FEATURE_EVENT_REMAP`).
+    let moved = unsafe {
+        libc::mremap(
+            tmp,
+            len,
+            len,
+            libc::MREMAP_MAYMOVE | libc::MREMAP_FIXED,
+            addr as *mut libc::c_void,
+        )
+    };
+    if moved == libc::MAP_FAILED {
+        let err = io::Error::last_os_error();
+        // SAFETY: `mremap` failed, so `tmp` is still mapped at its staging address.
+        unsafe { libc::munmap(tmp, len) };
+        return Err(MemoryBackendError::Apply(err));
     }
     Ok(())
 }
@@ -748,5 +947,249 @@ mod tests {
             recv_frame::<FromHandler>(&b),
             Err(MemoryBackendError::Gone)
         ));
+    }
+
+    /// Replacing a `Lazy` mapping with a `File` mapping via `apply(..., atomic = true)` while a
+    /// thread sleeps in `handle_userfault` on that range must not expose `PROT_NONE` (which would
+    /// SIGSEGV the sleeping thread) and must preserve `uffd` registration (`UFFD_FEATURE_EVENT_REMAP`).
+    #[test]
+    fn test_apply_atomic_preserves_uffd_while_waiter_sleeps() {
+        use std::os::unix::fs::FileExt;
+        use userfaultfd::Event;
+
+        let ps = host_page_size();
+        let ps_usize = usize::try_from(ps).unwrap();
+        let size = 2 * ps_usize;
+        let uffd = UffdBuilder::new()
+            .require_features(FeatureFlags::EVENT_REMAP)
+            .close_on_exec(true)
+            .non_blocking(false)
+            .user_mode_only(true)
+            .create()
+            .unwrap();
+        // SAFETY: `dup` returns a new valid fd for the same userfaultfd description.
+        let uffd_for_apply = unsafe { Uffd::from_raw_fd(libc::dup(uffd.as_raw_fd())) };
+
+        // Initial Lazy mapping of 2 pages.
+        // SAFETY: Reserves a fresh anonymous 2-page virtual range owned by this test.
+        let base = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                size,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(base, libc::MAP_FAILED);
+        let region = Region {
+            host_addr: base as u64,
+            size: size as u64,
+            guest_memory: true,
+            memory: Arc::new(()),
+        };
+        apply(
+            &uffd_for_apply,
+            &region,
+            &[Entry::Lazy {
+                offset: 0,
+                len: size as u64,
+            }],
+            &[],
+            false,
+        )
+        .unwrap();
+
+        // Backing memfd with known bytes on both pages.
+        let mfd = memfd::MemfdOptions::default()
+            .create("test-atomic")
+            .unwrap();
+        let file = mfd.into_file();
+        file.set_len(size as u64).unwrap();
+        file.write_all_at(&vec![0x42u8; ps_usize], 0).unwrap();
+        file.write_all_at(&vec![0x99u8; ps_usize], ps).unwrap();
+
+        // Spawn reader0 touching page 0; it blocks in handle_userfault on the Lazy VMA.
+        let addr0 = region.host_addr;
+        let reader0 = std::thread::spawn(move || {
+            // SAFETY: `addr0` is within the test's 2-page mapping, kept alive until joined.
+            unsafe { *(addr0 as *const u8) }
+        });
+        match uffd.read_event().unwrap().unwrap() {
+            Event::Pagefault { addr, .. } => assert_eq!(addr as u64, addr0),
+            other => panic!("expected pagefault on page 0, got {other:?}"),
+        }
+
+        // Atomically replace the 2-page Lazy mapping with File(memfd) while reader0 sleeps!
+        let entries = [Entry::File {
+            offset: 0,
+            len: size as u64,
+            fd: 0,
+            file_offset: 0,
+        }];
+        let mapper = std::thread::spawn(move || {
+            apply(&uffd_for_apply, &region, &entries, &[file], true).unwrap();
+        });
+
+        // Drain the UFFD_EVENT_REMAP so mremap completes.
+        match uffd.read_event().unwrap().unwrap() {
+            Event::Remap { from, to, len } => {
+                assert_ne!(from as u64, addr0);
+                assert_eq!(to as u64, addr0);
+                assert_eq!(len, size);
+            }
+            other => panic!("expected Event::Remap, got {other:?}"),
+        }
+        mapper.join().unwrap();
+
+        // Resolve page 0 via UFFDIO_CONTINUE: reader0 wakes and reads 0x42 without SIGSEGV!
+        uffd.r#continue(addr0 as *mut libc::c_void, ps_usize, true)
+            .unwrap();
+        assert_eq!(reader0.join().unwrap(), 0x42);
+
+        // Touching page 1 triggers a MINOR fault, proving uffd registration was preserved.
+        let addr1 = addr0 + ps;
+        let reader1 = std::thread::spawn(move || {
+            // SAFETY: `addr1` is within the test's 2-page mapping, kept alive until joined.
+            unsafe { *(addr1 as *const u8) }
+        });
+        match uffd.read_event().unwrap().unwrap() {
+            Event::Pagefault { addr, .. } => assert_eq!(addr as u64, addr1),
+            other => panic!("expected minor pagefault on page 1, got {other:?}"),
+        }
+        uffd.r#continue(addr1 as *mut libc::c_void, ps_usize, true)
+            .unwrap();
+        assert_eq!(reader1.join().unwrap(), 0x99);
+
+        // SAFETY: `base` was mapped by this test and both reader threads have been joined.
+        unsafe { libc::munmap(base, size) };
+    }
+
+    /// If the backend socket closes while `apply(..., atomic = true)` is blocked inside `mremap`
+    /// awaiting `UFFD_EVENT_REMAP`, `watch_backend_loss` must still detect the hangup and fire its
+    /// loss callback promptly rather than hanging indefinitely (hotbed review 254 finding 1374).
+    #[test]
+    fn test_watch_backend_loss_fires_while_mremap_blocks() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use userfaultfd::Event;
+
+        let ps = host_page_size();
+        let size = usize::try_from(ps).unwrap();
+        let uffd = UffdBuilder::new()
+            .require_features(FeatureFlags::EVENT_REMAP)
+            .close_on_exec(true)
+            .non_blocking(true)
+            .user_mode_only(true)
+            .create()
+            .unwrap();
+        // SAFETY: `dup` returns a valid fd for the same userfaultfd description.
+        let uffd_for_apply = unsafe { Uffd::from_raw_fd(libc::dup(uffd.as_raw_fd())) };
+
+        // SAFETY: Reserves a fresh anonymous 1-page virtual range owned by this test.
+        let base = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                size,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(base, libc::MAP_FAILED);
+        let region = Region {
+            host_addr: base as u64,
+            size: size as u64,
+            guest_memory: true,
+            memory: Arc::new(()),
+        };
+        apply(
+            &uffd_for_apply,
+            &region,
+            &[Entry::Lazy { offset: 0, len: ps }],
+            &[],
+            false,
+        )
+        .unwrap();
+
+        let (client, server) = UnixStream::pair().unwrap();
+        let stop = Arc::new(EventFd::new(libc::EFD_NONBLOCK).unwrap());
+        let epoll = Epoll::new().unwrap();
+        epoll
+            .ctl(
+                ControlOperation::Add,
+                client.as_raw_fd(),
+                EpollEvent::new(EventSet::empty(), WATCH_STREAM),
+            )
+            .unwrap();
+        epoll
+            .ctl(
+                ControlOperation::Add,
+                stop.as_raw_fd(),
+                EpollEvent::new(EventSet::IN, WATCH_STOP),
+            )
+            .unwrap();
+
+        let alive = Arc::new(());
+        let lost = Arc::new(AtomicBool::new(false));
+        let lost_flag = Arc::clone(&lost);
+        let watch_alive = Arc::downgrade(&alive);
+        let watcher = std::thread::spawn(move || {
+            watch_backend_loss(epoll, client, stop, watch_alive, move || {
+                lost_flag.store(true, Ordering::Release);
+            });
+        });
+
+        let mfd = memfd::MemfdOptions::default()
+            .create("test-watch-loss")
+            .unwrap();
+        let file = mfd.into_file();
+        file.set_len(ps).unwrap();
+        let entries = [Entry::File {
+            offset: 0,
+            len: ps,
+            fd: 0,
+            file_offset: 0,
+        }];
+        // Block the mapper inside `mremap` (nothing reads `uffd` yet).
+        let mapper = std::thread::spawn(move || {
+            apply(&uffd_for_apply, &region, &entries, &[file], true).unwrap();
+        });
+
+        // Wait until the kernel has queued `UFFD_EVENT_REMAP` on `uffd` (without reading it),
+        // proving `mapper` is blocked inside `mremap` before we close the peer socket (review 259
+        // finding 1414).
+        let mut pfd = libc::pollfd {
+            fd: uffd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: Valid `pollfd` pointing to `uffd`'s open file descriptor.
+        let ready = unsafe { libc::poll(&mut pfd, 1, 5_000) };
+        assert_eq!(
+            ready, 1,
+            "timed out waiting for mremap to queue UFFD_EVENT_REMAP"
+        );
+        assert_ne!(pfd.revents & libc::POLLIN, 0);
+
+        // Simulate backend crash: close backend socket while `mremap` is blocked awaiting remap read.
+        drop(server);
+        watcher.join().unwrap();
+        assert!(
+            lost.load(Ordering::Acquire),
+            "watcher did not detect backend loss while mremap was blocked"
+        );
+
+        // Drain the remap event so `mapper` unblocks and exits cleanly.
+        assert!(matches!(
+            uffd.read_event().unwrap().unwrap(),
+            Event::Remap { .. }
+        ));
+        mapper.join().unwrap();
+        drop(alive);
+
+        // SAFETY: `base` was mapped by this test and the mapper thread has been joined.
+        unsafe { libc::munmap(base, size) };
     }
 }

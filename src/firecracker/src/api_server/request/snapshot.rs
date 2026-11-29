@@ -56,12 +56,6 @@ fn parse_put_snapshot_create(body: &Body) -> Result<ParsedRequest, RequestError>
     // `mem_file_path` may be missing: a `Mappings` memory backend persists guest memory itself,
     // which the VMM checks, knowing the backend.
     let snapshot_config = serde_json::from_slice::<CreateSnapshotParams>(body.raw())?;
-    #[cfg(feature = "cladefs")]
-    if snapshot_config.mem_file_path.is_some() && snapshot_config.memory_cell.is_some() {
-        return Err(RequestError::SerdeJson(serde_json::Error::custom(
-            "too many fields: either `mem_file_path` or `memory_cell` exclusively is required",
-        )));
-    }
     Ok(ParsedRequest::new_sync(VmmAction::CreateSnapshot(
         snapshot_config,
     )))
@@ -121,8 +115,6 @@ fn parse_put_snapshot_load(body: &Body) -> Result<ParsedRequest, RequestError> {
         vsock_override: snapshot_config.vsock_override,
         #[cfg(feature = "cladefs")]
         cladefs_overrides: snapshot_config.cladefs_overrides,
-        #[cfg(feature = "cladefs")]
-        memory_cell: snapshot_config.memory_cell,
         clock_realtime: snapshot_config.clock_realtime,
         huge_pages: snapshot_config.huge_pages,
     };
@@ -171,8 +163,6 @@ mod tests {
             mem_file_path: Some(PathBuf::from("bar")),
             sync_snapshot_files: true,
             #[cfg(feature = "cladefs")]
-            memory_cell: None,
-            #[cfg(feature = "cladefs")]
             for_migration: false,
         };
         assert_eq!(
@@ -192,8 +182,6 @@ mod tests {
             mem_file_path: Some(PathBuf::from("bar")),
             sync_snapshot_files: false,
             #[cfg(feature = "cladefs")]
-            memory_cell: None,
-            #[cfg(feature = "cladefs")]
             for_migration: false,
         };
         assert_eq!(
@@ -211,8 +199,6 @@ mod tests {
             mem_file_path: Some(PathBuf::from("bar")),
             sync_snapshot_files: true,
             #[cfg(feature = "cladefs")]
-            memory_cell: None,
-            #[cfg(feature = "cladefs")]
             for_migration: false,
         };
         assert_eq!(
@@ -222,26 +208,6 @@ mod tests {
 
         #[cfg(feature = "cladefs")]
         {
-            use vmm::vmm_config::snapshot::{CreateMemoryCellConfig, MemoryCellConfig};
-            let body = r#"{
-                "snapshot_path": "foo",
-                "memory_cell": {}
-            }"#;
-            let expected_config = CreateSnapshotParams {
-                snapshot_type: SnapshotType::Full,
-                snapshot_path: PathBuf::from("foo"),
-                mem_file_path: None,
-                sync_snapshot_files: true,
-                memory_cell: Some(CreateMemoryCellConfig::default()),
-                for_migration: false,
-            };
-            assert_eq!(
-                vmm_action_from_request(
-                    parse_put_snapshot(&Body::new(body), Some("create")).unwrap()
-                ),
-                VmmAction::CreateSnapshot(expected_config)
-            );
-
             let body = r#"{
                 "snapshot_path": "foo",
                 "mem_file_path": "bar",
@@ -253,7 +219,6 @@ mod tests {
                 snapshot_path: PathBuf::from("foo"),
                 mem_file_path: Some(PathBuf::from("bar")),
                 sync_snapshot_files: true,
-                memory_cell: None,
                 for_migration: true,
             };
             assert_eq!(
@@ -262,125 +227,6 @@ mod tests {
                 ),
                 VmmAction::CreateSnapshot(expected_config)
             );
-
-            // A memory cell named at a snapshot, as a cold boot's once was, is refused: every VM's
-            // memory is its memory cell's window already (board 14415).
-            let body = r#"{
-                "snapshot_path": "foo",
-                "memory_cell": {
-                    "path_on_host": "/cells/mem",
-                    "cladefsd_socket": "/run/cladefsd.sock"
-                }
-            }"#;
-            parse_put_snapshot(&Body::new(body), Some("create")).unwrap_err();
-
-            let eph_create = r#"{
-                "snapshot_path": "foo",
-                "memory_cell": { "ephemeral": true }
-            }"#;
-            assert_eq!(
-                vmm_action_from_request(
-                    parse_put_snapshot(&Body::new(eph_create), Some("create")).unwrap()
-                ),
-                VmmAction::CreateSnapshot(CreateSnapshotParams {
-                    snapshot_type: SnapshotType::Full,
-                    snapshot_path: PathBuf::from("foo"),
-                    mem_file_path: None,
-                    sync_snapshot_files: true,
-                    memory_cell: Some(CreateMemoryCellConfig { ephemeral: true }),
-                    for_migration: false,
-                })
-            );
-            let eph_load = r#"{
-                "snapshot_path": "foo",
-                "mem_backend": {
-                    "backend_path": "/cells/mem",
-                    "backend_type": "Cell"
-                },
-                "memory_cell": {
-                    "cladefsd_socket": "/run/cladefsd.sock",
-                    "ephemeral": true
-                }
-            }"#;
-            assert_eq!(
-                vmm_action_from_request(
-                    parse_put_snapshot(&Body::new(eph_load), Some("load")).unwrap()
-                ),
-                VmmAction::LoadSnapshot(LoadSnapshotParams {
-                    snapshot_path: PathBuf::from("foo"),
-                    mem_backend: MemBackendConfig {
-                        backend_path: PathBuf::from("/cells/mem"),
-                        backend_type: MemBackendType::Cell,
-                    },
-                    track_dirty_pages: false,
-                    resume_vm: false,
-                    network_overrides: vec![],
-                    vsock_override: None,
-                    cladefs_overrides: vec![],
-                    memory_cell: Some(MemoryCellConfig {
-                        tenant: 0,
-                        cell: 0,
-                        version: 0,
-                        cladefsd_socket: PathBuf::from("/run/cladefsd.sock"),
-                        ephemeral: true,
-                        diff_files: vec![],
-                    }),
-                    clock_realtime: false,
-                    huge_pages: SnapshotLoadHugePageConfig::Snapshot,
-                })
-            );
-
-            // Loading with a memory cell base and diff files layered on top.
-            let body = r#"{
-                "snapshot_path": "foo",
-                "mem_backend": {
-                    "backend_path": "/cells/dst-mem",
-                    "backend_type": "Cell"
-                },
-                "memory_cell": {
-                    "tenant": 1,
-                    "cell": 2,
-                    "version": 3,
-                    "cladefsd_socket": "/run/cladefsd.sock",
-                    "diff_files": ["/tmp/diff0", "/tmp/diff1"]
-                }
-            }"#;
-            let expected_load = LoadSnapshotParams {
-                snapshot_path: PathBuf::from("foo"),
-                mem_backend: MemBackendConfig {
-                    backend_path: PathBuf::from("/cells/dst-mem"),
-                    backend_type: MemBackendType::Cell,
-                },
-                track_dirty_pages: false,
-                resume_vm: false,
-                network_overrides: vec![],
-                vsock_override: None,
-                cladefs_overrides: vec![],
-                memory_cell: Some(MemoryCellConfig {
-                    tenant: 1,
-                    cell: 2,
-                    version: 3,
-                    cladefsd_socket: PathBuf::from("/run/cladefsd.sock"),
-                    ephemeral: false,
-                    diff_files: vec![PathBuf::from("/tmp/diff0"), PathBuf::from("/tmp/diff1")],
-                }),
-                clock_realtime: false,
-                huge_pages: SnapshotLoadHugePageConfig::Snapshot,
-            };
-            assert_eq!(
-                vmm_action_from_request(
-                    parse_put_snapshot(&Body::new(body), Some("load")).unwrap()
-                ),
-                VmmAction::LoadSnapshot(expected_load)
-            );
-
-            // Both mem_file_path and memory_cell are refused.
-            let both = r#"{
-                "snapshot_path": "foo",
-                "mem_file_path": "bar",
-                "memory_cell": {}
-            }"#;
-            parse_put_snapshot(&Body::new(both), Some("create")).unwrap_err();
         }
 
         // Neither: a Mappings memory backend persists guest memory, which the VMM checks.
@@ -394,8 +240,6 @@ mod tests {
                 snapshot_path: PathBuf::from("foo"),
                 mem_file_path: None,
                 sync_snapshot_files: true,
-                #[cfg(feature = "cladefs")]
-                memory_cell: None,
                 #[cfg(feature = "cladefs")]
                 for_migration: false,
             })
@@ -427,8 +271,6 @@ mod tests {
             vsock_override: None,
             #[cfg(feature = "cladefs")]
             cladefs_overrides: vec![],
-            #[cfg(feature = "cladefs")]
-            memory_cell: None,
             clock_realtime: false,
             huge_pages: SnapshotLoadHugePageConfig::Hugetlbfs2M,
         };
@@ -464,8 +306,6 @@ mod tests {
             vsock_override: None,
             #[cfg(feature = "cladefs")]
             cladefs_overrides: vec![],
-            #[cfg(feature = "cladefs")]
-            memory_cell: None,
             clock_realtime: false,
             huge_pages: SnapshotLoadHugePageConfig::Snapshot,
         };
@@ -502,8 +342,6 @@ mod tests {
             vsock_override: None,
             #[cfg(feature = "cladefs")]
             cladefs_overrides: vec![],
-            #[cfg(feature = "cladefs")]
-            memory_cell: None,
             clock_realtime: false,
             huge_pages: SnapshotLoadHugePageConfig::Snapshot,
         };
@@ -548,8 +386,6 @@ mod tests {
             vsock_override: None,
             #[cfg(feature = "cladefs")]
             cladefs_overrides: vec![],
-            #[cfg(feature = "cladefs")]
-            memory_cell: None,
             clock_realtime: false,
             huge_pages: SnapshotLoadHugePageConfig::Snapshot,
         };
@@ -582,8 +418,6 @@ mod tests {
             vsock_override: None,
             #[cfg(feature = "cladefs")]
             cladefs_overrides: vec![],
-            #[cfg(feature = "cladefs")]
-            memory_cell: None,
             clock_realtime: false,
             huge_pages: SnapshotLoadHugePageConfig::Snapshot,
         };

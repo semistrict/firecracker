@@ -21,10 +21,6 @@ extern crate cladefs;
 #[cfg(feature = "cladefs")]
 extern crate virtio_extent;
 
-/// cladefs: a VM's memory, a memory cell's window, booted or restored (TASK-456.3, board 14415).
-#[cfg(feature = "cladefs")]
-pub mod cladefs_memory;
-
 /// Implements platform specific functionality.
 /// Supported platforms: x86_64 and aarch64.
 pub mod arch;
@@ -482,8 +478,6 @@ impl Vmm {
             pmem_devices: pmem,
             #[cfg(feature = "cladefs")]
             cladefs_devices: extent,
-            #[cfg(feature = "cladefs")]
-            memory_cell: crate::cladefs_memory::boot_config(),
             // serial_config is marked serde(skip) so that it doesnt end up in snapshots
             serial_config: None,
             memory_hotplug,

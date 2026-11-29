@@ -106,9 +106,6 @@ pub enum StartMicrovmError {
     /// Cannot start the thread that starts extent-store devices' threads: {0}
     #[cfg(feature = "cladefs")]
     ExtentThreads(io::Error),
-    /// Cannot make guest memory a memory cell's window: {0}
-    #[cfg(feature = "cladefs")]
-    CellMemory(#[from] crate::cladefs_memory::CellMemoryError),
     /// Error creating legacy device: {0}
     #[cfg(target_arch = "x86_64")]
     CreateLegacyDevice(device_manager::legacy::LegacyDeviceError),
@@ -814,7 +811,6 @@ fn allocate_backend_memory(
 }
 
 /// The memory of the VM `vm_resources` boot into `vm`, with no memory backend.
-#[cfg(not(feature = "cladefs"))]
 fn allocate_local_memory(
     vm: &KvmVm,
     vm_resources: &VmResources,
@@ -846,23 +842,6 @@ fn refuse_backend_pmem(vm_resources: &VmResources) -> Result<(), StartMicrovmErr
         true => Err(PmemError::NoMemoryBackend.into()),
         false => Ok(()),
     }
-}
-
-/// cladefs: the memory of the VM `vm_resources` boot into `vm` with no memory backend, as
-/// upstream's: but in one piece, one memory cell's window (board 14415), as a restored VM's is.
-#[cfg(feature = "cladefs")]
-fn allocate_local_memory(
-    vm: &KvmVm,
-    vm_resources: &VmResources,
-) -> Result<BootMemory, StartMicrovmError> {
-    refuse_backend_pmem(vm_resources)?;
-    let hotpluggable = hotpluggable_region(vm, vm_resources)?;
-    let guest_memory = vm_resources.allocate_cell_memory(hotpluggable)?;
-    Ok(BootMemory::split(
-        guest_memory,
-        hotpluggable.map(|(addr, _)| addr),
-        HashMap::new(),
-    ))
 }
 
 fn allocate_virtio_mem_address(

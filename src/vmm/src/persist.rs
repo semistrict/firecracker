@@ -39,11 +39,8 @@ use crate::utils::u64_to_usize;
 use crate::vmm_config::boot_source::BootSourceConfig;
 use crate::vmm_config::instance_info::InstanceInfo;
 use crate::vmm_config::machine_config::{HugePageConfig, MachineConfigError, MachineConfigUpdate};
-#[cfg(feature = "cladefs")]
-use crate::vmm_config::snapshot::MemoryCellSnapshot;
 use crate::vmm_config::snapshot::{CreateSnapshotParams, LoadSnapshotParams, MemBackendType};
 use crate::vstate::kvm::KvmState;
-#[cfg(feature = "cladefs")]
 use crate::vstate::memory::GuestMemoryExtension;
 use crate::vstate::memory::{
     self, GuestAddress, GuestMemoryState, GuestRegionMmap, GuestRegionType, MemoryError,
@@ -171,10 +168,7 @@ pub enum CreateSnapshotError {
     SerializeMicrovmState(#[from] crate::snapshot::SnapshotError),
     /// Cannot perform {0} on the snapshot backing file: {1}
     SnapshotBackingFile(&'static str, io::Error),
-    /// cladefs: cannot write guest memory into a memory cell: {0}
-    #[cfg(feature = "cladefs")]
-    MemoryCell(#[from] crate::cladefs_memory::CellMemoryError),
-    /// A snapshot's guest memory goes to one place: `mem_file_path`, or the `Mappings` memory backend, which persists it itself (or cladefs's `memory_cell`)
+    /// A snapshot's guest memory requires `mem_file_path` (always for `Diff` snapshots), or a `Mappings` memory backend for `Full` snapshots
     MemoryTarget,
     /// The memory backend failed to persist guest memory: {0}
     MemoryBackend(#[from] crate::memory_backend::MemoryBackendError),
@@ -188,10 +182,6 @@ pub const SNAPSHOT_VERSION: Version = Version::new(13, 0, 0);
 pub struct SnapshotOutcome {
     /// The `Mappings` memory backend's result, which persisted guest memory itself.
     pub memory_backend: Option<serde_json::Value>,
-    /// cladefs: the memory cell's version guest memory was written into, with `memory_cell`
-    /// (TASK-456.4).
-    #[cfg(feature = "cladefs")]
-    pub memory_cell: Option<MemoryCellSnapshot>,
 }
 
 /// Creates a Microvm snapshot.
@@ -224,8 +214,8 @@ pub fn create_snapshot(
     written
 }
 
-/// Writes a Microvm snapshot: its state, then its memory: through the `Mappings` memory backend,
-/// which persists it itself, to `mem_file_path`, or (cladefs) straight into a memory cell.
+/// Writes a Microvm snapshot: its state, then its memory: to `mem_file_path` if given (`Full` or
+/// `Diff`), or through the `Mappings` memory backend when `mem_file_path` is omitted (`Full`).
 fn write_snapshot(
     vmm: &mut Vmm,
     vm_info: &VmInfo,
@@ -237,15 +227,12 @@ fn write_snapshot(
         ))
     })?;
     let backend = kvm_vm.memory_backend().cloned();
-    #[cfg(not(feature = "cladefs"))]
-    let memory_cell = false;
-    #[cfg(feature = "cladefs")]
-    let memory_cell = params.memory_cell.is_some();
-    // One place for guest memory: the backend, a file, or a memory cell.
-    if usize::from(backend.is_some())
-        + usize::from(params.mem_file_path.is_some())
-        + usize::from(memory_cell)
-        != 1
+    // `mem_file_path` writes memory (Full or Diff) to a file even on a Mappings VM (e.g. Diff
+    // snapshots for live migration); omitting `mem_file_path` asks the Mappings backend to persist
+    // (Full snapshots only).
+    if params.mem_file_path.is_none()
+        && (backend.is_none()
+            || params.snapshot_type == crate::vmm_config::snapshot::SnapshotType::Diff)
     {
         return Err(CreateSnapshotError::MemoryTarget);
     }
@@ -262,20 +249,16 @@ fn write_snapshot(
 
     let kvm_vm = vmm.vm.as_kvm().expect("checked above");
     let mut outcome = SnapshotOutcome::default();
-    if let Some(backend) = backend {
-        // Device state saved, the vCPUs paused: the handler persists memory as it now is.
-        outcome.memory_backend = Some(backend.persist()?);
-        kvm_vm.protect_unplugged_slots()?;
-    } else if let Some(mem_file_path) = &params.mem_file_path {
+    if let Some(mem_file_path) = &params.mem_file_path {
         kvm_vm.snapshot_memory_to_file(
             mem_file_path,
             params.snapshot_type,
             params.sync_snapshot_files,
         )?;
-    }
-    #[cfg(feature = "cladefs")]
-    if let Some(ref cell_cfg) = params.memory_cell {
-        outcome.memory_cell = Some(crate::cladefs_memory::snapshot_memory(cell_cfg)?);
+    } else if let Some(backend) = backend {
+        // Device state saved, the vCPUs paused: the handler persists memory as it now is.
+        outcome.memory_backend = Some(backend.persist()?);
+        kvm_vm.protect_unplugged_slots()?;
         if params.snapshot_type == crate::vmm_config::snapshot::SnapshotType::Full {
             kvm_vm.reset_dirty_bitmap();
             kvm_vm.guest_memory().reset_dirty();
@@ -467,9 +450,6 @@ pub enum RestoreFromSnapshotGuestMemoryError {
     BackendPmemNeedsUffd,
     /// Error serving guest memory through a Mappings memory backend: {0}
     Mappings(#[from] MappingsMemoryError),
-    /// cladefs: error restoring guest memory from a memory cell: {0}
-    #[cfg(feature = "cladefs")]
-    Cell(#[from] crate::cladefs_memory::CellMemoryError),
 }
 
 /// Loads a Microvm snapshot producing a 'paused' Microvm.
@@ -636,28 +616,6 @@ pub fn restore_from_snapshot(
             memory_backend = Some(backend);
             (guest_memory, None)
         }
-        // cladefs: a memory cell's window, by the code a fresh boot's is (TASK-456.3, board 14415).
-        #[cfg(feature = "cladefs")]
-        MemBackendType::Cell => (
-            crate::cladefs_memory::guest_memory(
-                crate::cladefs_memory::Source::Restore {
-                    store: mem_backend_path,
-                    config: params
-                        .memory_cell
-                        .as_ref()
-                        .ok_or(crate::cladefs_memory::CellMemoryError::NoMemoryCell)
-                        .map_err(RestoreFromSnapshotGuestMemoryError::Cell)?,
-                },
-                mem_state.regions(),
-                track_dirty_pages,
-                !matches!(
-                    vm_resources.machine_config.huge_pages,
-                    crate::vmm_config::machine_config::HugePageConfig::None
-                ),
-            )
-            .map_err(RestoreFromSnapshotGuestMemoryError::Cell)?,
-            None,
-        ),
     };
     drop(pmem);
     vm_resources.pmem.backend.extend(backend_pmem);
@@ -818,8 +776,6 @@ pub enum MappingsMemoryError {
     HugePages,
     /// No seccomp filter for the VMM thread, which the memory backend's thread runs under
     NoSeccompFilter,
-    /// Guest memory whose host mapping is another's can't be a Mappings memory backend's
-    Unowned,
     /// {0}
     Backend(#[from] crate::memory_backend::MemoryBackendError),
 }
@@ -846,9 +802,7 @@ pub(crate) fn guest_memory_from_mappings(
     let pmem_mappings = describe_pmem(&mappings, pmem);
     let mut holds: Vec<Arc<dyn std::fmt::Debug + Send + Sync>> = Vec::new();
     for region in &guest_memory {
-        holds.push(Arc::new(
-            region.mapping().ok_or(MappingsMemoryError::Unowned)?,
-        ));
+        holds.push(Arc::new(region.mapping()));
     }
     holds.extend(
         pmem.iter()

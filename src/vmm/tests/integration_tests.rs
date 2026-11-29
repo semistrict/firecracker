@@ -263,8 +263,6 @@ fn verify_create_snapshot(
         mem_file_path: Some(memory_file.as_path().to_path_buf()),
         sync_snapshot_files: true,
         #[cfg(feature = "cladefs")]
-        memory_cell: None,
-        #[cfg(feature = "cladefs")]
         for_migration: false,
     };
 
@@ -334,8 +332,6 @@ fn verify_load_snapshot(
             vsock_override: None,
             #[cfg(feature = "cladefs")]
             cladefs_overrides: vec![],
-            #[cfg(feature = "cladefs")]
-            memory_cell: None,
             clock_realtime: false,
             huge_pages,
         }))
@@ -410,8 +406,6 @@ fn test_load_snapshot_rejects_hugetlbfs_with_file_backend() {
             vsock_override: None,
             #[cfg(feature = "cladefs")]
             cladefs_overrides: vec![],
-            #[cfg(feature = "cladefs")]
-            memory_cell: None,
             clock_realtime: false,
             huge_pages: SnapshotLoadHugePageConfig::Hugetlbfs2M,
         }))
@@ -487,8 +481,6 @@ fn verify_load_snap_disallowed_after_boot_resources(res: VmmAction, res_name: &s
         vsock_override: None,
         #[cfg(feature = "cladefs")]
         cladefs_overrides: vec![],
-        #[cfg(feature = "cladefs")]
-        memory_cell: None,
         clock_realtime: false,
         huge_pages: SnapshotLoadHugePageConfig::Snapshot,
     });
@@ -680,8 +672,6 @@ fn snapshot(vmm: &Arc<Mutex<Vmm>>, event_manager: &mut EventManager) -> (TempFil
                 mem_file_path: Some(memory_file.as_path().to_path_buf()),
                 sync_snapshot_files: true,
                 #[cfg(feature = "cladefs")]
-                memory_cell: None,
-                #[cfg(feature = "cladefs")]
                 for_migration: false,
             }),
             event_manager,
@@ -714,8 +704,6 @@ fn restore_with_uffd(snapshot_file: &TempFile, socket: &Path) -> Arc<Mutex<Vmm>>
             vsock_override: None,
             #[cfg(feature = "cladefs")]
             cladefs_overrides: vec![],
-            #[cfg(feature = "cladefs")]
-            memory_cell: None,
             clock_realtime: false,
             huge_pages: SnapshotLoadHugePageConfig::Snapshot,
         }))
@@ -1138,8 +1126,6 @@ fn test_boot_snapshot_and_restore_with_mappings_memory_backend() {
                 mem_file_path: None,
                 sync_snapshot_files: true,
                 #[cfg(feature = "cladefs")]
-                memory_cell: None,
-                #[cfg(feature = "cladefs")]
                 for_migration: false,
             }),
             &mut event_manager,
@@ -1188,8 +1174,6 @@ fn test_boot_snapshot_and_restore_with_mappings_memory_backend() {
             vsock_override: None,
             #[cfg(feature = "cladefs")]
             cladefs_overrides: vec![],
-            #[cfg(feature = "cladefs")]
-            memory_cell: None,
             clock_realtime: false,
             huge_pages: SnapshotLoadHugePageConfig::Snapshot,
         }))
