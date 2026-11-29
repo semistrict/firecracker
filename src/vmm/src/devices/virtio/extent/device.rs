@@ -10,16 +10,15 @@ use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
 use std::sync::Arc;
 
 use event_manager::{EventOps, Events, MutEventSubscriber};
-use virtio_extent::Workers;
 use virtio_extent::persist::SnapshotError;
+use virtio_extent::Workers;
 use vmm_sys_util::eventfd::EventFd;
 
 use super::window::ExtentVm;
 use super::worker::{ExtentQueue, QueueVector};
 use super::{
-    ConfigInterrupt, EXTENT_MAX_QUEUES, EXTENT_QUEUE_SIZE, PmemWindow, PrefaultGuestMemory,
+    ConfigInterrupt, PmemWindow, PrefaultGuestMemory, EXTENT_MAX_QUEUES, EXTENT_QUEUE_SIZE,
 };
-use crate::devices::virtio::ActivateError;
 use crate::devices::virtio::device::{
     ActiveState, DeviceState, VirtioDevice, VirtioDeviceType, VirtioShmRegion,
 };
@@ -27,6 +26,7 @@ use crate::devices::virtio::generated::virtio_config::VIRTIO_F_VERSION_1;
 use crate::devices::virtio::generated::virtio_ring::VIRTIO_RING_F_EVENT_IDX;
 use crate::devices::virtio::queue::Queue;
 use crate::devices::virtio::transport::VirtioInterrupt;
+use crate::devices::virtio::ActivateError;
 use crate::impl_device_type;
 use crate::logger::error;
 use crate::vmm_config::cladefs::CladefsDeviceConfig;
@@ -479,8 +479,11 @@ mod tests {
             .to_string();
         assert_eq!(
             refused,
-            "Extent device: the driver took features 0x120000001 of the 0x120000011 offered, \
-             where a driver of protocol version 5 takes every one: it is of another"
+            format!(
+                "Extent device: the driver took features 0x120000001 of the 0x120000011 offered, \
+                 where a driver of protocol version {} takes every one: it is of another",
+                virtio_extent::protocol::VIRTIO_EXTENT_VERSION,
+            )
         );
     }
 }

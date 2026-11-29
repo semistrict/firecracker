@@ -8,10 +8,10 @@
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use virtio_extent::protocol::{VIRTIO_EXTENT_VERSION, check_version};
+use virtio_extent::protocol::{check_version, VIRTIO_EXTENT_VERSION};
 
 use super::device::{Extent, ExtentError, Making};
-use super::{EXTENT_QUEUE_SIZE, PrefaultGuestMemory};
+use super::{PrefaultGuestMemory, EXTENT_QUEUE_SIZE};
 use crate::devices::virtio::device::VirtioDeviceType;
 use crate::devices::virtio::persist::{PersistError as VirtioStateError, VirtioDeviceState};
 use crate::snapshot::Persist;
@@ -109,8 +109,8 @@ impl<'a> Persist<'a> for Extent {
 
 #[cfg(test)]
 mod tests {
-    use virtio_extent::CacheType;
     use virtio_extent::persist::{ConfigState, MappingContentsState, MappingState, State};
+    use virtio_extent::CacheType;
 
     use super::*;
 
@@ -123,8 +123,11 @@ mod tests {
             .to_string();
         assert_eq!(
             refused,
-            "The snapshot's extent device is of protocol version 6, this VMM's 5: its guest's \
-             driver is of another"
+            format!(
+                "The snapshot's extent device is of protocol version {}, this VMM's \
+                 {VIRTIO_EXTENT_VERSION}: its guest's driver is of another",
+                VIRTIO_EXTENT_VERSION + 1,
+            )
         );
     }
 
