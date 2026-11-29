@@ -16,7 +16,9 @@ use vmm_sys_util::eventfd::EventFd;
 
 use super::window::ExtentVm;
 use super::worker::{ExtentQueue, QueueVector};
-use super::{ConfigInterrupt, EXTENT_MAX_QUEUES, EXTENT_QUEUE_SIZE, PrefaultGuestMemory};
+use super::{
+    ConfigInterrupt, EXTENT_MAX_QUEUES, EXTENT_QUEUE_SIZE, PmemWindow, PrefaultGuestMemory,
+};
 use crate::devices::virtio::ActivateError;
 use crate::devices::virtio::device::{
     ActiveState, DeviceState, VirtioDevice, VirtioDeviceType, VirtioShmRegion,
@@ -88,8 +90,9 @@ impl Extent {
         vm: Arc<KvmVm>,
         config: CladefsDeviceConfig,
         queues: usize,
+        pmem_window: Option<PmemWindow>,
     ) -> Result<Self, ExtentError> {
-        Self::make(vm, config, queues, Making::Boot)
+        Self::make(vm, config, queues, Making::Boot, pmem_window)
     }
 
     /// A device as `config` describes, with `queues` request queues, made as `making` says: its
@@ -100,12 +103,13 @@ impl Extent {
         config: CladefsDeviceConfig,
         queues: usize,
         making: Making<'_>,
+        pmem_window: Option<PmemWindow>,
     ) -> Result<Self, ExtentError> {
         if !(1..=EXTENT_MAX_QUEUES).contains(&queues) {
             return Err(ExtentError::Queues(config.id.clone(), queues));
         }
         let count = u16::try_from(queues).expect("the queues are few");
-        let window_vm = Arc::new(ExtentVm::new(vm));
+        let window_vm = Arc::new(ExtentVm::new(vm, pmem_window));
         let lost = on_lost(&config.id);
         let device = match making {
             Making::Boot => virtio_extent::Device::new(config, count, window_vm, lost)?,
@@ -476,7 +480,7 @@ mod tests {
         assert_eq!(
             refused,
             "Extent device: the driver took features 0x120000001 of the 0x120000011 offered, \
-             where a driver of protocol version 4 takes every one: it is of another"
+             where a driver of protocol version 5 takes every one: it is of another"
         );
     }
 }

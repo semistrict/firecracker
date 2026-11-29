@@ -39,6 +39,9 @@ pub struct ExtentConstructorArgs<'a> {
     pub vm: Arc<KvmVm>,
     /// Maps the window's pages for the guest ahead of its accesses, if given.
     pub prefault: Option<Arc<dyn PrefaultGuestMemory>>,
+    /// cladefs board 14666: its window, if its VM's restored pmem device of its ID, which the
+    /// memory backend serves, is it, where that device's snapshot placed it.
+    pub pmem_window: Option<super::PmemWindow>,
 }
 
 /// Errors restoring an extent-store device.
@@ -94,7 +97,8 @@ impl<'a> Persist<'a> for Extent {
         }
         let config = CladefsDeviceConfig::from(&state.device.config);
         let making = Making::Restore(&state.device);
-        let mut extent = Extent::make(constructor_args.vm, config, count, making)?;
+        let pmem_window = constructor_args.pmem_window;
+        let mut extent = Extent::make(constructor_args.vm, config, count, making, pmem_window)?;
         if let Some(prefault) = constructor_args.prefault {
             extent.set_prefault(prefault);
         }
@@ -119,7 +123,7 @@ mod tests {
             .to_string();
         assert_eq!(
             refused,
-            "The snapshot's extent device is of protocol version 5, this VMM's 4: its guest's \
+            "The snapshot's extent device is of protocol version 6, this VMM's 5: its guest's \
              driver is of another"
         );
     }

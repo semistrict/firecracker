@@ -704,12 +704,24 @@ impl<'a> Persist<'a> for PciDevices {
                     .iter()
                     .map(|extent| &extent.device_state),
             )?;
+            // cladefs board 14666: the restored pmem devices the memory backend serves that are
+            // extent devices' windows, where their snapshots placed them.
+            let pmem_windows = crate::devices::virtio::extent::pmem_windows(
+                constructor_args.vm,
+                (state.pmem_devices.iter())
+                    .map(|pmem| &pmem.device_state)
+                    .filter(|pmem| pmem.config.size_mib.is_some())
+                    .map(|pmem| (pmem.config.id.as_str(), &pmem.config_space)),
+            );
             for extent_state in &state.extent_devices {
                 let device = Arc::new(Mutex::new(Extent::restore(
                     ExtentConstructorArgs {
                         mem,
                         vm: constructor_args.vm.clone(),
                         prefault: prefault.clone(),
+                        pmem_window: pmem_windows
+                            .get(&extent_state.device_state.device.config.id)
+                            .copied(),
                     },
                     &extent_state.device_state,
                 )?));

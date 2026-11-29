@@ -23,15 +23,22 @@ use crate::vstate::vm::KvmVm;
 #[derive(Debug)]
 pub(super) struct ExtentVm {
     vm: Arc<KvmVm>,
+    /// cladefs board 14666: the device's window, if its VM's pmem device of its ID, which the
+    /// memory backend serves, is it.
+    pmem_window: Option<virtio_extent::PmemWindow>,
 }
 
 impl ExtentVm {
-    pub(super) fn new(vm: Arc<KvmVm>) -> Self {
-        Self { vm }
+    pub(super) fn new(vm: Arc<KvmVm>, pmem_window: Option<virtio_extent::PmemWindow>) -> Self {
+        Self { vm, pmem_window }
     }
 }
 
 impl virtio_extent::WindowVm for ExtentVm {
+    fn pmem_window(&self) -> Option<virtio_extent::PmemWindow> {
+        self.pmem_window
+    }
+
     /// The window's BAR, in the 64-bit MMIO gap: a power of two in size, the window's length
     /// rounded up, and aligned to it, as BARs are; the guest finds it there, as Firecracker
     /// relocates no BAR. Restored from a snapshot, where it was, which the VM's resource

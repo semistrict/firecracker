@@ -303,6 +303,13 @@ pub fn build_microvm_for_boot(
         vm_resources.net_builder.iter(),
         event_manager,
     )?;
+    // cladefs board 14666: the backend's pmem devices that are extent devices' windows, by ID.
+    #[cfg(feature = "cladefs")]
+    let pmem_windows = crate::devices::virtio::extent::pmem_windows(
+        &kvm_vm,
+        pmem.iter()
+            .map(|(id, memory)| (id.as_str(), &memory.config_space)),
+    );
     attach_pmem_devices(
         &mut device_manager,
         &vm,
@@ -317,6 +324,7 @@ pub fn build_microvm_for_boot(
         &vm,
         &mut boot_cmdline,
         &vm_resources.cladefs.configs,
+        &pmem_windows,
         event_manager,
         vm_resources.pci_enabled,
         vm_resources.machine_config.vcpu_count,
@@ -1059,12 +1067,17 @@ fn confine_extent_threads(seccomp_filters: &BpfThreadMap) -> Result<(), StartMic
 /// MMIO transport has no way to describe, so the devices are refused on it. On x86-64, KVM maps the
 /// windows' pages for the guest as the extent daemon maps them, with a vCPU of their own, whose ID
 /// follows the guest's `vcpu_count` vCPUs'. Each device has a request queue per vCPU (TASK-276).
+/// cladefs board 14666: a device whose ID is that of one of `pmem_windows`, the memory backend's
+/// pmem devices, has that device's memory as its window, which the guest's driver claims, as the
+/// kernel's command line lists it (`virtio_extent.windows`), rather than `virtio_pmem`.
 #[cfg(feature = "cladefs")]
+#[allow(clippy::too_many_arguments)]
 fn attach_extent_devices(
     device_manager: &mut DeviceManager,
     vm: &Vm,
     cmdline: &mut LoaderKernelCmdline,
     configs: &[CladefsDeviceConfig],
+    pmem_windows: &HashMap<String, crate::devices::virtio::extent::PmemWindow>,
     event_manager: &mut EventManager,
     pci_enabled: bool,
     vcpu_count: u16,
@@ -1080,12 +1093,15 @@ fn attach_extent_devices(
     let kvm_vm = vm.as_kvm().ok_or(AttachDeviceError::NotSupported)?;
     #[cfg(target_arch = "x86_64")]
     let mut prefault = None;
+    let mut windows = Vec::new();
     for config in configs {
         let id = config.id.clone();
         // cladefs: a request queue per vCPU (TASK-276).
         let queues = crate::devices::virtio::extent::request_queues(vcpu_count);
+        let pmem_window = pmem_windows.get(&id).copied();
+        windows.extend(pmem_window.map(|window| format!("{:#x}", window.start)));
         #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
-        let mut extent = Extent::new(kvm_vm.clone(), config.clone(), queues)?;
+        let mut extent = Extent::new(kvm_vm.clone(), config.clone(), queues, pmem_window)?;
         #[cfg(target_arch = "x86_64")]
         if config.dax_window_size.is_some() {
             use crate::devices::virtio::extent::KvmPrefault;
@@ -1100,6 +1116,9 @@ fn attach_extent_devices(
         }
         let device = Arc::new(Mutex::new(extent));
         device_manager.attach_boot_virtio_device(vm, id, device, cmdline, event_manager, false)?;
+    }
+    if !windows.is_empty() {
+        cmdline.insert_str(format!("virtio_extent.windows={}", windows.join(",")))?;
     }
     Ok(())
 }

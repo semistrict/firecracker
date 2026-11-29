@@ -24,12 +24,37 @@ mod worker;
 use std::sync::Arc;
 
 pub use virtio_extent::protocol::QUEUE_SIZE as EXTENT_QUEUE_SIZE;
-pub use virtio_extent::{PrefaultGuestMemory, dax_window_at};
+pub use virtio_extent::{PmemWindow, PrefaultGuestMemory, dax_window_at};
 
 pub use self::device::{Extent, ExtentError};
+
 #[cfg(target_arch = "x86_64")]
 pub use self::window::KvmPrefault;
+use crate::devices::virtio::pmem::device::ConfigSpace as PmemConfigSpace;
 use crate::devices::virtio::transport::{VirtioInterrupt, VirtioInterruptType};
+use crate::vstate::vm::KvmVm;
+
+/// cladefs board 14666: the windows of the extent devices whose IDs are those of `pmem`, the pmem
+/// devices the memory backend of `vm` serves (`size_mib`), each with its configuration's place in
+/// guest physical memory: such a device's memory is the extent device's window. None unless that
+/// backend is a `Mappings` one (cladefs hotbed review 219), the extent daemon's, which alone maps
+/// extents into a window; a `Uffd` backend's pmem devices are pmem devices only.
+pub fn pmem_windows<'a>(
+    vm: &KvmVm,
+    pmem: impl Iterator<Item = (&'a str, &'a PmemConfigSpace)>,
+) -> std::collections::HashMap<String, PmemWindow> {
+    if vm.memory_backend().is_none() {
+        return std::collections::HashMap::new();
+    }
+    pmem.map(|(id, space)| {
+        let window = PmemWindow {
+            start: space.start,
+            len: space.size,
+        };
+        (id.to_owned(), window)
+    })
+    .collect()
+}
 
 /// The device's request queues, interchangeable, which a driver may use one per CPU of (cladefs
 /// TASK-26.18.5): as many as its VM has vCPUs ([`request_queues`]), each with an MSI-X vector and a
