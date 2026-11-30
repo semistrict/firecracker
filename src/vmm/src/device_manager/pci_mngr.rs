@@ -728,7 +728,7 @@ impl<'a> Persist<'a> for PciDevices {
                     .vm_resources
                     .cladefs
                     .configs
-                    .push((&extent_state.device_state.device.config).into());
+                    .push(device.lock().unwrap().config().clone());
                 pci_devices.restore_pci_device(
                     constructor_args.vm,
                     device,

@@ -8,10 +8,10 @@
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use virtio_extent::protocol::{check_version, VIRTIO_EXTENT_VERSION};
+use virtio_extent::protocol::{VIRTIO_EXTENT_F_DISK, VIRTIO_EXTENT_VERSION, check_version};
 
-use super::device::{Extent, ExtentError, Making};
 use super::PrefaultGuestMemory;
+use super::device::{Extent, ExtentError, Making};
 use crate::devices::virtio::persist::{PersistError as VirtioStateError, VirtioDeviceState};
 use crate::snapshot::Persist;
 use crate::vmm_config::cladefs::CladefsDeviceConfig;
@@ -78,8 +78,12 @@ impl<'a> Persist<'a> for Extent {
             )
             .into());
         }
-        let config = CladefsDeviceConfig::from(&state.device.config);
-        let making = Making::Restore(&state.device);
+        // cladefs: `VIRTIO_EXTENT_F_DISK` lives in `virtio_state.avail_features` rather than the
+        // frozen V3 `virtio_extent::persist::State`, so restore `disk` from the feature bit.
+        let mut device = state.device.clone();
+        device.config.disk = (state.virtio_state.avail_features & (1 << VIRTIO_EXTENT_F_DISK)) != 0;
+        let config = CladefsDeviceConfig::from(&device.config);
+        let making = Making::Restore(&device);
         let pmem_window = constructor_args.pmem_window;
         let mut extent = Extent::make(constructor_args.vm, config, making, pmem_window)?;
         if let Some(prefault) = constructor_args.prefault {
@@ -92,8 +96,8 @@ impl<'a> Persist<'a> for Extent {
 
 #[cfg(test)]
 mod tests {
-    use virtio_extent::persist::{ConfigState, MappingContentsState, MappingState, State};
     use virtio_extent::CacheType;
+    use virtio_extent::persist::{ConfigState, MappingContentsState, MappingState, State};
 
     use super::*;
     use crate::devices::virtio::device::VirtioDeviceType;
@@ -158,6 +162,7 @@ mod tests {
                 cladefsd_socket: "/cladefsd.sock".into(),
                 cache_type: CacheType::Unsafe,
                 stream: None,
+                disk: false,
             },
             window_addr: Some(1 << 40),
             target: cladefs::CellSnapshot::Version(cladefs::CellVersion {
