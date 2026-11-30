@@ -4,7 +4,7 @@
 use std::fs::{File, OpenOptions};
 use std::path::PathBuf;
 
-use vmm::persist::MicrovmState;
+use vmm::persist::{MicrovmState, load_microvm_state, save_microvm_state};
 use vmm::snapshot::Snapshot;
 
 // Some errors are only used in aarch64 code
@@ -24,7 +24,7 @@ pub enum UtilsError {
 #[allow(unused)]
 pub fn open_vmstate(snapshot_path: &PathBuf) -> Result<Snapshot<MicrovmState>, UtilsError> {
     let mut snapshot_reader = File::open(snapshot_path).map_err(UtilsError::VmStateFileOpen)?;
-    Snapshot::load(&mut snapshot_reader).map_err(UtilsError::VmStateLoad)
+    load_microvm_state(&mut snapshot_reader).map_err(UtilsError::VmStateLoad)
 }
 
 // This method is used only in aarch64 code so far
@@ -36,9 +36,6 @@ pub fn save_vmstate(microvm_state: MicrovmState, output_path: &PathBuf) -> Resul
         .truncate(true)
         .open(output_path)
         .map_err(UtilsError::OutputFileOpen)?;
-    let mut snapshot = Snapshot::new(microvm_state);
-    snapshot
-        .save(&mut output_file)
-        .map_err(UtilsError::VmStateSave)?;
+    save_microvm_state(&microvm_state, &mut output_file).map_err(UtilsError::VmStateSave)?;
     Ok(())
 }

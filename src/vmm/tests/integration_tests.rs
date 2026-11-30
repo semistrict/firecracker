@@ -20,7 +20,7 @@ use vmm::memory_backend::{Entry, FromHandler, ToHandler, recv_frame, send_frame}
 use vmm::persist::{
     GuestMemoryFromFileError, GuestRegionUffdMapping, MicrovmState, MicrovmStateError,
     RestoreFromSnapshotError, RestoreFromSnapshotGuestMemoryError, VirtioDevicesState, VmInfo,
-    snapshot_state_sanity_check,
+    load_microvm_state, snapshot_state_sanity_check,
 };
 use vmm::resources::VmResources;
 use vmm::rpc_interface::{
@@ -28,7 +28,6 @@ use vmm::rpc_interface::{
     VmmData,
 };
 use vmm::seccomp::get_empty_filters;
-use vmm::snapshot::Snapshot;
 use vmm::test_utils::mock_resources::{MockVmResources, NOISY_KERNEL_IMAGE};
 use vmm::test_utils::{build_vmm, create_vmm, default_vmm, default_vmm_no_boot, mock_resources};
 use vmm::vmm_config::balloon::BalloonDeviceConfig;
@@ -277,7 +276,7 @@ fn verify_create_snapshot(
 
     // Check that we can deserialize the microVM state from `snapshot_file`.
     let restored_microvm_state: MicrovmState =
-        Snapshot::load(&mut snapshot_file.as_file()).unwrap().data;
+        load_microvm_state(&mut snapshot_file.as_file()).unwrap().data;
 
     assert_eq!(restored_microvm_state.vm_info, vm_info);
 
@@ -449,7 +448,7 @@ fn get_microvm_state_from_snapshot(pci_enabled: bool) -> MicrovmState {
 
     // Deserialize the microVM state.
     snapshot_file.as_file().seek(SeekFrom::Start(0)).unwrap();
-    Snapshot::load(&mut snapshot_file.as_file()).unwrap().data
+    load_microvm_state(&mut snapshot_file.as_file()).unwrap().data
 }
 
 fn verify_load_snap_disallowed_after_boot_resources(res: VmmAction, res_name: &str) {

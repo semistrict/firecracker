@@ -38,15 +38,15 @@ use crate::snapshot::crc::CRC64Writer;
 pub use crate::snapshot::persist::Persist;
 
 #[cfg(target_arch = "x86_64")]
-const SNAPSHOT_MAGIC_ID: u64 = 0x0710_1984_8664_0000u64;
+pub(crate) const SNAPSHOT_MAGIC_ID: u64 = 0x0710_1984_8664_0000u64;
 
 #[cfg(target_arch = "aarch64")]
-const SNAPSHOT_MAGIC_ID: u64 = 0x0710_1984_AAAA_0000u64;
+pub(crate) const SNAPSHOT_MAGIC_ID: u64 = 0x0710_1984_AAAA_0000u64;
 
 /// Maximum size in bytes for snapshot deserialization to prevent DOS attacks.
 /// Snapshots contain VM state which can be large, but we set a reasonable upper bound.
 /// This limit is 10MB which should be sufficient for any legitimate snapshot.
-const SNAPSHOT_DESERIALIZATION_BYTES_LIMIT: usize = 10_000_000;
+pub(crate) const SNAPSHOT_DESERIALIZATION_BYTES_LIMIT: usize = 10_000_000;
 
 /// Error definitions for the Snapshot API.
 #[derive(Debug, thiserror::Error, displaydoc::Display)]
@@ -72,17 +72,16 @@ fn serialize<S: Serialize, W: Write>(data: &S, write: &mut W) -> Result<(), Snap
 
 /// Firecracker snapshot header
 #[derive(Debug, Serialize, Deserialize)]
-struct SnapshotHdr {
+pub(crate) struct SnapshotHdr {
     /// magic value
-    magic: u64,
+    pub(crate) magic: u64,
     /// Snapshot data version
-    version: Version,
+    pub(crate) version: Version,
 }
 
-/// Assumes the raw bytes stream read from the given [`Read`] instance is a snapshot file,
-/// and returns the version of it.
-pub fn get_format_version<R: Read>(reader: &mut R) -> Result<Version, SnapshotError> {
-    // Check size limit before reading the full file to prevent DOS attacks
+/// Reads a snapshot stream up to [`SNAPSHOT_DESERIALIZATION_BYTES_LIMIT`], checking it is long
+/// enough to hold the trailing 8-byte CRC64.
+pub(crate) fn read_snapshot_bytes<R: Read>(reader: &mut R) -> Result<Vec<u8>, SnapshotError> {
     let mut buf = Vec::new();
     let bytes_read = reader
         .take((SNAPSHOT_DESERIALIZATION_BYTES_LIMIT + 1) as u64)
@@ -94,7 +93,6 @@ pub fn get_format_version<R: Read>(reader: &mut R) -> Result<Version, SnapshotEr
         ));
     }
 
-    // The last 8 bytes are the CRC, so we need to separate them for deserialization
     if buf.len() < 8 {
         return Err(SnapshotError::Io(std::io::Error::new(
             std::io::ErrorKind::UnexpectedEof,
@@ -102,24 +100,27 @@ pub fn get_format_version<R: Read>(reader: &mut R) -> Result<Version, SnapshotEr
         )));
     }
 
-    let (data_buf, _crc_buf) = buf.split_at(buf.len() - 8);
+    Ok(buf)
+}
 
-    // Since bitcode requires exact type matching, we need to try deserializing
-    // as the specific snapshot type we know about. In practice, all snapshots
-    // in Firecracker use MicrovmState as the data type.
-    use crate::persist::MicrovmState;
-
-    match bitcode::deserialize::<Snapshot<MicrovmState>>(data_buf) {
-        Ok(snapshot) => Ok(snapshot.header.version),
-        Err(e) => {
-            // If deserialization fails, it could be due to:
-            // 1. The snapshot was created with bincode (older versions)
-            // 2. The MicrovmState structure has changed and is incompatible
-            // 3. The snapshot file is corrupted
-            // Since supporting bincode is out of scope, we return a descriptive error.
-            Err(SnapshotError::Bitcode(e))
-        }
+/// Verifies the trailing 8-byte CRC64 over a full snapshot buffer.
+pub(crate) fn verify_crc(buf: &[u8]) -> Result<(), SnapshotError> {
+    let computed_checksum = crc64(0, buf);
+    // When we read the entire file, we also read the checksum into the buffer. The CRC has the
+    // property that crc(0, buf) == 0 iff the last 8 bytes of buf are the checksum
+    // of all the preceding bytes, and this is the property we are using here.
+    if computed_checksum != 0 {
+        return Err(SnapshotError::Crc64);
     }
+    Ok(())
+}
+
+/// Assumes the raw bytes stream read from the given [`Read`] instance is a snapshot file,
+/// and returns the version of it.
+pub fn get_format_version<R: Read>(reader: &mut R) -> Result<Version, SnapshotError> {
+    let buf = read_snapshot_bytes(reader)?;
+    let (data_buf, _crc_buf) = buf.split_at(buf.len() - 8);
+    crate::persist::get_microvm_state_format_version(data_buf)
 }
 
 /// Firecracker snapshot type
@@ -127,7 +128,7 @@ pub fn get_format_version<R: Read>(reader: &mut R) -> Result<Version, SnapshotEr
 /// A type used to store and load Firecracker snapshots of a particular version
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Snapshot<Data> {
-    header: SnapshotHdr,
+    pub(crate) header: SnapshotHdr,
     /// The data stored int his [`Snapshot`]
     pub data: Data,
 }
@@ -135,10 +136,15 @@ pub struct Snapshot<Data> {
 impl<Data> Snapshot<Data> {
     /// Constructs a new snapshot with the given `data`.
     pub fn new(data: Data) -> Self {
+        Self::with_version(data, SNAPSHOT_VERSION.clone())
+    }
+
+    /// Constructs a new snapshot with the given `data` and explicit format `version`.
+    pub fn with_version(data: Data, version: Version) -> Self {
         Self {
             header: SnapshotHdr {
                 magic: SNAPSHOT_MAGIC_ID,
-                version: SNAPSHOT_VERSION.clone(),
+                version,
             },
             data,
         }
@@ -180,36 +186,10 @@ impl<Data: DeserializeOwned> Snapshot<Data> {
     /// Loads a snapshot from the given [`Read`] instance, performing all validations
     /// (CRC, snapshot magic value, snapshot version).
     pub fn load<R: Read>(reader: &mut R) -> Result<Self, SnapshotError> {
-        // Check size limit before reading the full file to prevent DOS attacks
-        let mut buf = Vec::new();
-        let bytes_read = reader
-            .take((SNAPSHOT_DESERIALIZATION_BYTES_LIMIT + 1) as u64)
-            .read_to_end(&mut buf)?;
-
-        if bytes_read > SNAPSHOT_DESERIALIZATION_BYTES_LIMIT {
-            return Err(SnapshotError::SizeLimitExceeded(
-                SNAPSHOT_DESERIALIZATION_BYTES_LIMIT,
-            ));
-        }
-
-        // The last 8 bytes are the CRC, so we need to separate them
-        if buf.len() < 8 {
-            return Err(SnapshotError::Io(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "File too short to contain CRC",
-            )));
-        }
-
+        let buf = read_snapshot_bytes(reader)?;
         let (data_buf, _crc_buf) = buf.split_at(buf.len() - 8);
         let snapshot = Self::load_without_crc_check(data_buf)?;
-
-        let computed_checksum = crc64(0, buf.as_slice());
-        // When we read the entire file, we also read the checksum into the buffer. The CRC has the
-        // property that crc(0, buf.as_slice()) == 0 iff the last 8 bytes of buf are the checksum
-        // of all the preceding bytes, and this is the property we are using here.
-        if computed_checksum != 0 {
-            return Err(SnapshotError::Crc64);
-        }
+        verify_crc(buf.as_slice())?;
         Ok(snapshot)
     }
 }
