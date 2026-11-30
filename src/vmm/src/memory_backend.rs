@@ -562,8 +562,7 @@ impl Reader {
                         Ok((r, lazy))
                     }) {
                     Ok((r, lazy)) => {
-                        let atomic =
-                            r.guest_memory && !*backend.persisting.lock().expect("Poisoned lock");
+                        let atomic = !*backend.persisting.lock().expect("Poisoned lock");
                         apply(&self.uffd, r, &entries, &fds, atomic)?;
                         for entry in &entries {
                             let (offset, len) = entry.range();
@@ -658,7 +657,8 @@ fn apply(
         };
         if atomic {
             if let Some(mode) = mode {
-                apply_atomic_uffd(uffd, addr, len_usize, fd, file_offset, flags, mode)?;
+                let arm_wp = !r.guest_memory && matches!(entry, Entry::Zeros { .. });
+                apply_atomic_uffd(uffd, addr, len_usize, fd, file_offset, flags, mode, arm_wp)?;
                 continue;
             }
             let prot = if matches!(entry, Entry::None { .. }) {
@@ -733,7 +733,10 @@ fn apply(
 }
 
 /// Stages a `uffd`-registered mapping at a private temporary address and atomically swaps it over
-/// `[addr, addr + len)` via `mremap(MREMAP_MAYMOVE | MREMAP_FIXED)`.
+/// `[addr, addr + len)` via `mremap(MREMAP_MAYMOVE | MREMAP_FIXED)`. When `arm_wp` is true
+/// (window `Entry::Zeros`), write-protection markers are installed on the staging range before
+/// `mremap` so no vCPU can observe an unprotected zero page.
+#[allow(clippy::too_many_arguments)]
 fn apply_atomic_uffd(
     uffd: &Uffd,
     addr: u64,
@@ -742,6 +745,7 @@ fn apply_atomic_uffd(
     file_offset: libc::off_t,
     flags: libc::c_int,
     mode: RegisterMode,
+    arm_wp: bool,
 ) -> Result<(), MemoryBackendError> {
     // SAFETY: Maps a private staging range at a kernel-chosen address unreachable by any other
     // thread.
@@ -762,6 +766,20 @@ fn apply_atomic_uffd(
         // SAFETY: `tmp` was just mapped with length `len`.
         unsafe { libc::munmap(tmp, len) };
         return Err(MemoryBackendError::Register(err));
+    }
+    if arm_wp {
+        let mut wp = UffdioWriteProtect {
+            start: tmp as u64,
+            len: len as u64,
+            mode: UFFDIO_WRITEPROTECT_MODE_WP,
+        };
+        // SAFETY: UFFDIO_WRITEPROTECT on the unreachable staging range just registered for WP.
+        if unsafe { libc::ioctl(uffd.as_raw_fd(), UFFDIO_WRITEPROTECT as _, &mut wp) } < 0 {
+            let err = io::Error::last_os_error();
+            // SAFETY: `tmp` was just mapped with length `len`.
+            unsafe { libc::munmap(tmp, len) };
+            return Err(MemoryBackendError::Apply(err));
+        }
     }
     // SAFETY: `tmp` is a private registered VMA of `len` bytes; `addr` is within this region's
     // reservation. `MREMAP_MAYMOVE | MREMAP_FIXED` atomically replaces `[addr, addr + len)`
