@@ -34,7 +34,11 @@ use crate::logger::{info, warn};
 use crate::memory_backend::{self, MemoryBackend};
 use crate::resources::VmResources;
 use crate::seccomp::BpfThreadMap;
-use crate::snapshot::Snapshot;
+mod legacy_v12;
+pub use legacy_v12::{
+    SNAPSHOT_VERSION_V12, load_microvm_state, needs_v13, save_microvm_state,
+};
+pub(crate) use legacy_v12::get_microvm_state_format_version;
 use crate::utils::u64_to_usize;
 use crate::vmm_config::boot_source::BootSourceConfig;
 use crate::vmm_config::instance_info::InstanceInfo;
@@ -287,8 +291,7 @@ fn snapshot_state_to_file(
         .open(snapshot_path)
         .map_err(|err| SnapshotBackingFile("open", err))?;
 
-    let snapshot = Snapshot::new(microvm_state);
-    snapshot.save(&mut snapshot_file)?;
+    save_microvm_state(microvm_state, &mut snapshot_file)?;
     snapshot_file
         .flush()
         .map_err(|err| SnapshotBackingFile("flush", err))?;
@@ -676,7 +679,7 @@ fn snapshot_state_from_file(
     snapshot_path: &Path,
 ) -> Result<MicrovmState, SnapshotStateFromFileError> {
     let mut snapshot_reader = File::open(snapshot_path)?;
-    let snapshot = Snapshot::load(&mut snapshot_reader)?;
+    let snapshot = load_microvm_state(&mut snapshot_reader)?;
 
     Ok(snapshot.data)
 }
