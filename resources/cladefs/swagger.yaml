@@ -118,8 +118,13 @@ definitions:
       dax_window_size:
         type: integer
         description:
-          The size in bytes of the DAX window, a multiple of 2 MiB, that the guest maps files'
-          data from. None without one.
+          The size in bytes of the PCI-BAR DAX window, a multiple of 2 MiB, that the guest maps
+          files' data from. Mutually exclusive with a matching backend-served pmem device.
+      dax_private_max_bytes:
+        type: integer
+        description:
+          Maximum bytes of copy-on-write private pages held in the DAX window at once (multiple of
+          the host page size; defaults to 1 GiB or the window size if smaller).
       cladefsd_socket:
         type: string
         description:
@@ -136,16 +141,38 @@ definitions:
           commits durable, uploaded. Unsafe answers them once ordered, the daemon making them
           durable soon after without the guest waiting; what a host's crash takes since the last
           upload is lost, as of a disk image whose flushes the host drops.
+      stream:
+        $ref: "#/definitions/CladefsStream"
+        description:
+          The vsock port and host listener socket (`<vsock_uds>_<port>`) over which guest requests
+          reach cladefsd.
+      disk:
+        type: boolean
+        default: false
+        description:
+          When true, exposes the cell as a block device (`VIRTIO_EXTENT_F_DISK`, `/dev/vextN`)
+          whose DAX window is a matching backend-served pmem device (`size_mib`) of the same ID.
+
+  CladefsStream:
+    type: object
+    required:
+      - port
+      - listener
+    properties:
+      port:
+        type: integer
+        description: Vsock port on the host that the guest driver connects to.
+      listener:
+        type: string
+        description: Host Unix socket path (`<vsock_uds>_<port>`) bound for cladefsd to accept.
 
   CladefsOverride:
     type: object
     description:
-      cladefs's extent-store device restored from a snapshot opens the store at
-      path_on_host, forked from the snapshot's version of its cell if it doesn't
-      exist, rather than the store the snapshotted VM had.
+      Overrides an extent-store device's store path, daemon socket, and/or vsock stream on
+      snapshot restore.
     required:
       - id
-      - path_on_host
     properties:
       id:
         type: string
@@ -154,11 +181,16 @@ definitions:
       path_on_host:
         type: string
         description:
-          The store's directory
+          The store's ID (`TENANT/CELL` or `0/0`), if not the snapshotted VM's
       cladefsd_socket:
         type: string
         description:
           The extent daemon's socket, if not the snapshotted VM's
+      stream:
+        $ref: "#/definitions/CladefsStream"
+        description:
+          The restored VM's vsock port and listener socket (`<vsock_uds>_<port>`). Snapshots never
+          record a stream path.
 
   # Properties of firecracker.yaml's SnapshotCreateParams.
   SnapshotCreateParams:

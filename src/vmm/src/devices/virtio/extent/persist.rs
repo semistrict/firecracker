@@ -73,7 +73,7 @@ impl<'a> Persist<'a> for Extent {
         if !state.virtio_state.queues.is_empty() {
             return Err(VirtioStateError::QueueConstruction(
                 crate::devices::virtio::queue::QueueError::InvalidSize(
-                    state.virtio_state.queues.len() as u16,
+                    u16::try_from(state.virtio_state.queues.len()).unwrap_or(u16::MAX),
                 ),
             )
             .into());
