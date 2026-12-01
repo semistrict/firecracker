@@ -263,24 +263,67 @@ impl PmemMmap {
     /// Anonymous memory of `len` bytes, a multiple of [`Pmem::ALIGNMENT`], for a device the
     /// VM's memory backend serves, which fills its pages as they are first touched.
     pub fn anonymous(len: u64) -> Result<Self, PmemError> {
-        // SAFETY: We are calling the system call with valid arguments and checking the returned
-        // value
-        let mmap_ptr = unsafe {
+        // Reserve `len + ALIGNMENT` so the returned HVA is 2 MiB-aligned (matching the 2 MiB
+        // guest physical alignment from `past_mmio64_memory`), enabling Linux THP and KVM 2 MiB
+        // NPT huge pages on unprotected `Entry::Zeros` disk windows.
+        let align = Self::ALIGNMENT;
+        if len == 0 || !len.is_multiple_of(align) {
+            return Err(PmemError::BackendMemory(
+                std::io::ErrorKind::InvalidInput.into(),
+            ));
+        }
+        let total = len
+            .checked_add(align)
+            .ok_or_else(|| PmemError::BackendMemory(std::io::ErrorKind::InvalidInput.into()))?;
+        // SAFETY: Reserving an anonymous VMA; unaligned head and tail are unmapped below.
+        let raw = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
-                u64_to_usize(len),
+                u64_to_usize(total),
                 libc::PROT_READ | libc::PROT_WRITE,
                 libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
                 -1,
                 0,
             )
         };
-        if mmap_ptr == libc::MAP_FAILED {
+        if raw == libc::MAP_FAILED {
             return Err(PmemError::BackendMemory(std::io::Error::last_os_error()));
+        }
+        let raw_addr = raw as u64;
+        let aligned = raw_addr.next_multiple_of(align);
+        let head = aligned - raw_addr;
+        let tail = total - len - head;
+        // `head` and `tail` are disjoint page-aligned subranges of `raw..raw + total` outside
+        // `aligned..aligned + len`.
+        if head > 0 {
+            // SAFETY: `raw..raw + head` is the reservation's unaligned head, which nothing uses.
+            let trimmed = unsafe { libc::munmap(raw, u64_to_usize(head)) };
+            if trimmed != 0 {
+                let err = std::io::Error::last_os_error();
+                // SAFETY: Roll back the full reservation on trim failure.
+                unsafe {
+                    libc::munmap(raw, u64_to_usize(total));
+                }
+                return Err(PmemError::BackendMemory(err));
+            }
+        }
+        if tail > 0 {
+            // SAFETY: `aligned + len..aligned + len + tail` is the reservation's unaligned tail,
+            // which nothing uses.
+            let trimmed =
+                unsafe { libc::munmap((aligned + len) as *mut libc::c_void, u64_to_usize(tail)) };
+            if trimmed != 0 {
+                let err = std::io::Error::last_os_error();
+                // SAFETY: `head` was trimmed (or 0); roll back `aligned..aligned + len + tail`.
+                unsafe {
+                    libc::munmap(aligned as *mut libc::c_void, u64_to_usize(len + tail));
+                }
+                return Err(PmemError::BackendMemory(err));
+            }
         }
         Ok(Self {
             file_len: len,
-            mmap_ptr: mmap_ptr as u64,
+            mmap_ptr: aligned,
             mmap_len: len,
         })
     }

@@ -73,20 +73,6 @@ const UFFD_FEATURE_WP_HUGETLBFS_SHMEM: u64 = 1 << 12;
 const UFFD_FEATURE_WP_UNPOPULATED: u64 = 1 << 13;
 /// `UFFDIO_REGISTER_MODE_WP`, which the crate names only with its `linux5_7` feature.
 const UFFDIO_REGISTER_MODE_WP: u64 = 1 << 1;
-/// `UFFDIO_WRITEPROTECT`: `_IOWR(0xaa, 0x06, struct uffdio_writeprotect)`.
-const UFFDIO_WRITEPROTECT: libc::c_ulong = (3 << 30)
-    | ((std::mem::size_of::<UffdioWriteProtect>() as libc::c_ulong) << 16)
-    | (0xaa << 8)
-    | 0x06;
-/// `UFFDIO_WRITEPROTECT_MODE_WP`.
-const UFFDIO_WRITEPROTECT_MODE_WP: u64 = 1 << 0;
-
-#[repr(C)]
-struct UffdioWriteProtect {
-    start: u64,
-    len: u64,
-    mode: u64,
-}
 
 /// The most bytes a frame's JSON may have.
 const MAX_FRAME: usize = 64 << 20;
@@ -160,7 +146,7 @@ pub enum Entry {
         /// Its length.
         len: u64,
     },
-    /// Anonymous memory: zeros, made private by a store.
+    /// Anonymous memory: zeros, made private by a store (unregistered from UFFD so THP applies).
     Zeros {
         /// Where in the region it starts.
         offset: u64,
@@ -188,7 +174,7 @@ impl Entry {
     fn range(&self) -> (u64, u64) {
         match *self {
             Entry::File { offset, len, .. }
-            | Entry::Zeros { offset, len }
+            | Entry::Zeros { offset, len, .. }
             | Entry::None { offset, len }
             | Entry::Lazy { offset, len } => (offset, len),
         }
@@ -657,13 +643,11 @@ fn apply(
         let mode = match entry {
             Entry::File { .. } => Some(RegisterMode::MISSING | RegisterMode::MINOR | tracked),
             Entry::Lazy { .. } => Some(RegisterMode::MISSING | tracked),
-            Entry::Zeros { .. } => Some(tracked).filter(|mode| !mode.is_empty()),
-            Entry::None { .. } => None,
+            Entry::Zeros { .. } | Entry::None { .. } => None,
         };
         if atomic {
             if let Some(mode) = mode {
-                let arm_wp = !r.guest_memory && matches!(entry, Entry::Zeros { .. });
-                apply_atomic_uffd(uffd, addr, len_usize, fd, file_offset, flags, mode, arm_wp)?;
+                apply_atomic_uffd(uffd, addr, len_usize, fd, file_offset, flags, mode)?;
                 continue;
             }
             let prot = if matches!(entry, Entry::None { .. }) {
@@ -685,6 +669,14 @@ fn apply(
             };
             if mapped == libc::MAP_FAILED {
                 return Err(MemoryBackendError::Apply(io::Error::last_os_error()));
+            }
+            if matches!(entry, Entry::Zeros { .. }) {
+                // Best-effort THP hint so large zero mappings use 2 MiB host + NPT huge pages
+                // when `/sys/kernel/mm/transparent_hugepage/enabled` is `madvise`.
+                // SAFETY: `addr..addr + len_usize` was just mapped above.
+                unsafe {
+                    libc::madvise(addr as *mut libc::c_void, len_usize, libc::MADV_HUGEPAGE);
+                }
             }
             continue;
         }
@@ -710,18 +702,6 @@ fn apply(
             uffd.register_with_mode(addr as *mut libc::c_void, len_usize, mode)
                 .map_err(MemoryBackendError::Register)?;
         }
-        if !r.guest_memory && matches!(entry, Entry::Zeros { .. }) {
-            let mut wp = UffdioWriteProtect {
-                start: addr,
-                len,
-                mode: UFFDIO_WRITEPROTECT_MODE_WP,
-            };
-            // SAFETY: UFFDIO_WRITEPROTECT on the range just registered for WP, while still
-            // PROT_NONE so no vCPU can race it.
-            if unsafe { libc::ioctl(uffd.as_raw_fd(), UFFDIO_WRITEPROTECT as _, &mut wp) } < 0 {
-                return Err(MemoryBackendError::Apply(io::Error::last_os_error()));
-            }
-        }
         // SAFETY: Opens the range just mapped.
         if unsafe {
             libc::mprotect(
@@ -733,14 +713,18 @@ fn apply(
         {
             return Err(MemoryBackendError::Apply(io::Error::last_os_error()));
         }
+        if matches!(entry, Entry::Zeros { .. }) {
+            // SAFETY: `addr..addr + len_usize` was just mapped and opened above.
+            unsafe {
+                libc::madvise(addr as *mut libc::c_void, len_usize, libc::MADV_HUGEPAGE);
+            }
+        }
     }
     Ok(())
 }
 
 /// Stages a `uffd`-registered mapping at a private temporary address and atomically swaps it over
-/// `[addr, addr + len)` via `mremap(MREMAP_MAYMOVE | MREMAP_FIXED)`. When `arm_wp` is true
-/// (window `Entry::Zeros`), write-protection markers are installed on the staging range before
-/// `mremap` so no vCPU can observe an unprotected zero page.
+/// `[addr, addr + len)` via `mremap(MREMAP_MAYMOVE | MREMAP_FIXED)`.
 #[allow(clippy::too_many_arguments)]
 fn apply_atomic_uffd(
     uffd: &Uffd,
@@ -750,7 +734,6 @@ fn apply_atomic_uffd(
     file_offset: libc::off_t,
     flags: libc::c_int,
     mode: RegisterMode,
-    arm_wp: bool,
 ) -> Result<(), MemoryBackendError> {
     // SAFETY: Maps a private staging range at a kernel-chosen address unreachable by any other
     // thread.
@@ -771,21 +754,6 @@ fn apply_atomic_uffd(
         // SAFETY: `tmp` was just mapped with length `len`.
         unsafe { libc::munmap(tmp, len) };
         return Err(MemoryBackendError::Register(err));
-    }
-    if arm_wp {
-        let mut wp = UffdioWriteProtect {
-            start: tmp as u64,
-            len: len as u64,
-            mode: UFFDIO_WRITEPROTECT_MODE_WP,
-        };
-        // SAFETY: `tmp` was just registered with `UFFDIO_REGISTER_MODE_WP` and is unreachable by
-        // any other thread before `mremap`.
-        if unsafe { libc::ioctl(uffd.as_raw_fd(), UFFDIO_WRITEPROTECT as _, &mut wp) } < 0 {
-            let err = io::Error::last_os_error();
-            // SAFETY: `tmp` was just mapped with length `len`.
-            unsafe { libc::munmap(tmp, len) };
-            return Err(MemoryBackendError::Apply(err));
-        }
     }
     // SAFETY: `tmp` is a private registered VMA of `len` bytes; `addr` is within this region's
     // reservation. `MREMAP_MAYMOVE | MREMAP_FIXED` atomically replaces `[addr, addr + len)`
@@ -900,7 +868,7 @@ mod tests {
                     },
                     Entry::Zeros {
                         offset: 4096,
-                        len: 4096
+                        len: 4096,
                     },
                     Entry::None {
                         offset: 8192,
