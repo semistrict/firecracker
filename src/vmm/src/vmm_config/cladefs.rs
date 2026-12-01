@@ -13,11 +13,20 @@ pub use virtio_extent::CacheType;
 /// its filesystem in (cladefs's backlog doc-4), which cladefs's extent daemon serves.
 pub use virtio_extent::Config as CladefsDeviceConfig;
 /// Errors associated with the operations allowed on an extent-store device.
-pub use virtio_extent::ConfigError as CladefsConfigError;
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum CladefsConfigError {
+    /// {0}
+    #[error("{0}")]
+    Config(#[from] virtio_extent::ConfigError),
+    /// Legacy PCI shared-memory DAX windows are no longer supported in Firecracker.
+    #[error(
+        "dax_window_size is not supported in Firecracker; configure a memory-backed pmem device \
+         with the same id instead"
+    )]
+    DaxWindowUnsupported,
+}
 /// cladefs: where an extent-store device's guest sends its data requests over vsock (board 14663).
 pub use virtio_extent::StreamConfig as CladefsStreamConfig;
-/// The DAX window's sizes, and guest addresses, are multiples of this: huge pages'.
-pub use virtio_extent::protocol::DAX_WINDOW_ALIGNMENT;
 
 /// The cell state of an extent-store device, updated via `PATCH /cladefs/{id}` on a paused VM.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -50,6 +59,9 @@ impl CladefsBuilder {
     /// Adds `config`, or replaces the config with its ID, if it describes a device
     /// (`CladefsDeviceConfig::validate`).
     pub fn insert(&mut self, config: CladefsDeviceConfig) -> Result<(), CladefsConfigError> {
+        if config.dax_window_size.is_some() {
+            return Err(CladefsConfigError::DaxWindowUnsupported);
+        }
         config.validate()?;
         match self.configs.iter_mut().find(|c| c.id == config.id) {
             Some(existing) => *existing = config,
@@ -69,7 +81,7 @@ mod tests {
             tag: "fxfs".into(),
             path_on_host: "/store".into(),
             capacity: 1 << 30,
-            dax_window_size: Some(64 << 20),
+            dax_window_size: None,
             dax_private_max_bytes: None,
             cladefsd_socket: "/cladefsd.sock".into(),
             cache_type: CacheType::Writeback,
@@ -98,7 +110,15 @@ mod tests {
         long.tag = "x".repeat(37);
         assert_eq!(
             builder.insert(long.clone()),
-            Err(CladefsConfigError::InvalidTag(long.tag))
+            Err(CladefsConfigError::Config(
+                virtio_extent::ConfigError::InvalidTag(long.tag)
+            ))
+        );
+        let mut legacy = config("a");
+        legacy.dax_window_size = Some(64 << 20);
+        assert_eq!(
+            builder.insert(legacy),
+            Err(CladefsConfigError::DaxWindowUnsupported)
         );
         assert_eq!(builder.configs, vec![config("a")]);
     }
@@ -111,7 +131,6 @@ mod tests {
             "tag": "fxfs",
             "path_on_host": "/store",
             "capacity": 1073741824,
-            "dax_window_size": 67108864,
             "cladefsd_socket": "/cladefsd.sock",
             "cache_type": "Unsafe"
         }"#;

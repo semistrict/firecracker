@@ -233,10 +233,23 @@ fn write_snapshot(
     let backend = kvm_vm.memory_backend().cloned();
     // `mem_file_path` writes memory (Full or Diff) to a file even on a Mappings VM (e.g. Diff
     // snapshots for live migration); omitting `mem_file_path` asks the Mappings backend to persist
-    // (Full snapshots only).
+    // (Full snapshots only). A Full versioned snapshot (`!for_migration`) of a VM with
+    // backend-served pmem windows must omit `mem_file_path` so the backend persists the pmem
+    // window record and private pages too (review 268 finding 1483).
+    #[cfg(feature = "cladefs")]
+    let for_migration = params.for_migration;
+    #[cfg(not(feature = "cladefs"))]
+    let for_migration = false;
     if params.mem_file_path.is_none()
         && (backend.is_none()
             || params.snapshot_type == crate::vmm_config::snapshot::SnapshotType::Diff)
+    {
+        return Err(CreateSnapshotError::MemoryTarget);
+    }
+    if params.mem_file_path.is_some()
+        && params.snapshot_type == crate::vmm_config::snapshot::SnapshotType::Full
+        && !for_migration
+        && backend.as_ref().is_some_and(|b| b.has_pmem())
     {
         return Err(CreateSnapshotError::MemoryTarget);
     }

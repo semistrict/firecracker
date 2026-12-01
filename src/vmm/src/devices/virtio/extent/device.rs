@@ -1,22 +1,21 @@
 // Copyright 2026 cladefs authors. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The extent-store device as a virtio device of Firecracker's: cladefs's `virtio_extent::Device`
-//! and its window's shared memory region. The device has no request queues (board 15014): every
-//! guest request goes over the vsock stream directly to the extent daemon.
+//! The extent-store device as a virtio device of Firecracker's: cladefs's `virtio_extent::Device`.
+//! The device has no request queues (board 15014) and no PCI shared-memory DAX window (board
+//! 15204): every guest request goes over the vsock stream directly to the extent daemon, and any
+//! DAX window is a memory-backed `virtio-pmem` device (`F_PMEM_WINDOW`).
 
 use std::fmt;
+use std::ptr::NonNull;
 use std::sync::Arc;
 
 use event_manager::{EventOps, Events, MutEventSubscriber};
 use virtio_extent::persist::SnapshotError;
 use vmm_sys_util::eventfd::EventFd;
 
-use super::window::ExtentVm;
-use super::{ConfigInterrupt, PmemWindow, PrefaultGuestMemory};
-use crate::devices::virtio::device::{
-    ActiveState, DeviceState, VirtioDevice, VirtioDeviceType, VirtioShmRegion,
-};
+use super::{ConfigInterrupt, PmemWindow};
+use crate::devices::virtio::device::{ActiveState, DeviceState, VirtioDevice, VirtioDeviceType};
 use crate::devices::virtio::generated::virtio_config::VIRTIO_F_VERSION_1;
 use crate::devices::virtio::queue::Queue;
 use crate::devices::virtio::transport::VirtioInterrupt;
@@ -25,7 +24,6 @@ use crate::impl_device_type;
 use crate::logger::error;
 use crate::vmm_config::cladefs::CladefsDeviceConfig;
 use crate::vstate::memory::GuestMemoryMmap;
-use crate::vstate::vm::KvmVm;
 
 /// Errors making an extent-store device.
 #[derive(Debug, thiserror::Error, displaydoc::Display)]
@@ -34,6 +32,8 @@ pub enum ExtentError {
     Device(#[from] virtio_extent::Error),
     /// {0}
     Protocol(#[from] virtio_extent::protocol::VersionRefused),
+    /// dax_window_size is not supported in Firecracker; configure a memory-backed pmem device instead
+    DaxWindowUnsupported,
 }
 
 /// How a device is made: as its VM boots, or restored from a snapshot's state.
@@ -42,11 +42,36 @@ pub(super) enum Making<'a> {
     Restore(&'a virtio_extent::persist::State),
 }
 
+/// [`virtio_extent::WindowVm`] adapter for Firecracker: exposes only the optional memory-backed
+/// `virtio-pmem` window (`F_PMEM_WINDOW`) and refuses legacy `F_DAX` BAR/slot allocation.
+struct PmemWindowVm(Option<PmemWindow>);
+
+impl virtio_extent::WindowVm for PmemWindowVm {
+    fn pmem_window(&self) -> Option<PmemWindow> {
+        self.0
+    }
+
+    fn reserve(&self, _len: u64, _at: Option<u64>) -> Result<u64, virtio_extent::BoxError> {
+        Err("legacy F_DAX windows are not supported in Firecracker".into())
+    }
+
+    fn release(&self, _guest_addr: u64, _len: u64) {}
+
+    fn add_slot(
+        &self,
+        _guest_addr: u64,
+        _len: u64,
+        _host: NonNull<u8>,
+    ) -> Result<u32, virtio_extent::BoxError> {
+        Err("legacy F_DAX windows are not supported in Firecracker".into())
+    }
+
+    fn remove_slot(&self, _slot: u32) {}
+}
+
 /// A virtio extent-store device, on an extent store that cladefs's extent daemon serves.
 pub struct Extent {
     device: virtio_extent::Device,
-    /// The window's shared memory region, if the device has a window.
-    shm_regions: Vec<VirtioShmRegion>,
 
     // VirtIO fields
     avail_features: u64,
@@ -60,51 +85,40 @@ impl fmt::Debug for Extent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Extent")
             .field("device", &self.device)
-            .field("shm_regions", &self.shm_regions)
             .field("device_state", &self.device_state)
             .finish_non_exhaustive()
     }
 }
 
 impl Extent {
-    /// A device as `config` describes, in `vm`, which opens its store, creating it if it doesn't
-    /// exist, in the extent daemon, and maps its DAX window, if it has one, into the guest.
+    /// A device as `config` describes, which opens its store, creating it if it doesn't exist,
+    /// in the extent daemon.
     pub fn new(
-        vm: Arc<KvmVm>,
         config: CladefsDeviceConfig,
         pmem_window: Option<PmemWindow>,
     ) -> Result<Self, ExtentError> {
-        Self::make(vm, config, Making::Boot, pmem_window)
+        Self::make(config, Making::Boot, pmem_window)
     }
 
     /// A device as `config` describes, made as `making` says: its store opened, or, restored from
-    /// a snapshot, forked from the snapshot's copy if it doesn't exist; its window in guest memory
-    /// where the snapshot had it.
+    /// a snapshot, forked from the snapshot's copy if it doesn't exist.
     pub(super) fn make(
-        vm: Arc<KvmVm>,
         config: CladefsDeviceConfig,
         making: Making<'_>,
         pmem_window: Option<PmemWindow>,
     ) -> Result<Self, ExtentError> {
-        let window_vm = Arc::new(ExtentVm::new(vm, pmem_window));
+        if config.dax_window_size.is_some() {
+            return Err(ExtentError::DaxWindowUnsupported);
+        }
+        let window_vm = Arc::new(PmemWindowVm(pmem_window));
         let lost = on_lost(&config.id);
         let device = match making {
             Making::Boot => virtio_extent::Device::new(config, window_vm, lost)?,
             Making::Restore(state) => virtio_extent::Device::restore(state, window_vm, lost)?,
         };
-        let shm_regions = device
-            .shm_region()
-            .map(|region| VirtioShmRegion {
-                id: region.id,
-                guest_addr: region.guest_addr,
-                len: region.len,
-            })
-            .into_iter()
-            .collect();
         let avail_features = (1u64 << VIRTIO_F_VERSION_1) | device.features();
         Ok(Self {
             device,
-            shm_regions,
             avail_features,
             acked_features: 0,
             device_state: DeviceState::Inactive,
@@ -121,15 +135,9 @@ impl Extent {
         &self.device
     }
 
-    /// Has `prefault` map the DAX window's pages for the guest as the store maps them, rather
-    /// than the guest faulting on each.
-    pub fn set_prefault(&mut self, prefault: Arc<dyn PrefaultGuestMemory>) {
-        self.device.set_prefault(prefault);
-    }
-
     /// Activates the device (`VirtioDevice::activate`), on a thread under the VMM's seccomp filter:
-    /// verifies the driver's features and activates the device, which makes the DAX window and
-    /// registers the configuration change interrupt.
+    /// verifies the driver's features and activates the device, which registers the configuration
+    /// change interrupt.
     fn activate_confined(
         &mut self,
         mem: GuestMemoryMmap,
@@ -259,10 +267,6 @@ impl VirtioDevice for Extent {
             "extent device: the driver wrote {} bytes of config at {offset:#x}",
             data.len()
         );
-    }
-
-    fn shm_regions(&self) -> &[VirtioShmRegion] {
-        &self.shm_regions
     }
 
     fn activate(

@@ -115,16 +115,11 @@ definitions:
         type: integer
         description:
           The most bytes a store created holds.
-      dax_window_size:
-        type: integer
-        description:
-          The size in bytes of the PCI-BAR DAX window, a multiple of 2 MiB, that the guest maps
-          files' data from. Mutually exclusive with a matching backend-served pmem device.
       dax_private_max_bytes:
         type: integer
         description:
-          Maximum bytes of copy-on-write private pages held in the DAX window at once (multiple of
-          the host page size; defaults to 1 GiB or the window size if smaller).
+          Maximum bytes of copy-on-write private pages held in the pmem DAX window at once
+          (multiple of the host page size; defaults to 1 GiB or the window size if smaller).
       cladefsd_socket:
         type: string
         description:
