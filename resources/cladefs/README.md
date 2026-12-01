@@ -18,8 +18,7 @@ downstream fork carrying its own fixes can cherry-pick or drop individual commit
 4. `fix(vsock)`: reset connections in the RX queue on snapshot ahead of `TRANSPORT_RESET`
    (standalone).
 5. `fix(jailer)`: parse `/proc/misc` minors regardless of padding and warn on errors (standalone).
-6. `virtio-pci`: shared memory regions as a BAR with `SHARED_MEMORY_CFG` capabilities and device
-   types past 63 (standalone on `v1.18.0`; required by the `cladefs` commit).
+6. `virtio-pci`: device types past 63 (standalone on `v1.18.0`; required by the `cladefs` commit).
 7. `cladefs`: the `cladefs` Cargo feature (depends on commits 2 and 6; commits 1, 3, 4 and 5 may
    be omitted without conflict).
 
@@ -61,12 +60,12 @@ at `extern crate cladefs` in `src/vmm/src/lib.rs`.
   `cladefs_overrides` in `PUT /snapshot/load`. Without the feature, the first two are unknown
   paths and the fields are unknown, as upstream has them; so is `cladefs` in a VM's configuration
   file.
-- The extent device attaches over virtio-PCI alone (`--enable-pci`): its DAX window is a BAR
-  of its own, which a shared memory capability describes. Upstream's MMIO transport is as
-  upstream has it, with no way to describe the window, and a VM with the device on it does not
-  start (`StartMicrovmError::ExtentDevicesNeedPci`).
-- `FcExitCode::CladefsdLost` (158), when an extent device's daemon goes, and
-  `FcExitCode::AccessRefused` (159), when a guest's access to its DAX window stays refused.
+- The extent device attaches over virtio-PCI alone (`--enable-pci`): its device ID (`0x4658`) uses
+  virtio-PCI's transitional ID (`0x103f`) + subsystem device ID. Upstream's MMIO transport is as
+  upstream has it, and a VM with the device on it does not start
+  (`StartMicrovmError::ExtentDevicesNeedPci`). Any DAX window is a memory-backed `virtio-pmem`
+  device (`F_PMEM_WINDOW`) of the same ID.
+- `FcExitCode::CladefsdLost` (158), when an extent device's daemon goes.
 - Guest memory for cladefs VMs uses upstream Firecracker's generic `Mappings` memory backend
   (`PUT /memory-backend` on boot, `mem_backend.backend_type = "Mappings"` on restore, and
   `PUT /snapshot/create` without `mem_file_path` to persist through the backend), served by

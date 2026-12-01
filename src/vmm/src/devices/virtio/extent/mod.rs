@@ -6,28 +6,24 @@
 //! A guest that runs Fxfs itself stores its filesystem through this device, as extents its Fxfs
 //! names: immutable pieces of data, written once and sealed by the next commit, freed whole, and
 //! a root naming where the filesystem starts. cladefs's extent daemon, which the device connects
-//! to, keeps them in an cladefs extent store on local disk, and maps sealed extents into the
-//! device's DAX window, its shared memory region 0, from its cache of their pages, which the
+//! to, keeps them in a cladefs extent store on local disk, and maps sealed extents into the
+//! device's memory-backed pmem window (`F_PMEM_WINDOW`) from its cache of their pages, which the
 //! host's VMs share.
 //!
 //! The device is cladefs's `virtio_extent` crate, which every VMM hosting it shares: its protocol,
-//! its notices, its window and its snapshots. This is Firecracker's adapter, what the crate's
-//! README asks of one: the virtio-PCI transport (with no request queues; every guest request goes
-//! over the vsock stream), the window's BAR and memory slot ([`window`]), `KVM_PRE_FAULT_MEMORY`,
-//! and the device in Firecracker's snapshots ([`persist`]).
+//! its notices, and its snapshots. This is Firecracker's adapter: the virtio-PCI transport (with
+//! no request queues; every guest request goes over the vsock stream), the pmem window handoff
+//! ([`pmem_windows`]), and the device in Firecracker's snapshots ([`persist`]).
 
 pub mod device;
 pub mod persist;
-mod window;
 
 use std::sync::Arc;
 
-pub use virtio_extent::{PmemWindow, PrefaultGuestMemory, dax_window_at};
+pub use virtio_extent::PmemWindow;
 
 pub use self::device::{Extent, ExtentError};
 
-#[cfg(target_arch = "x86_64")]
-pub use self::window::KvmPrefault;
 use crate::devices::virtio::pmem::device::ConfigSpace as PmemConfigSpace;
 use crate::devices::virtio::transport::{VirtioInterrupt, VirtioInterruptType};
 use crate::vstate::vm::KvmVm;

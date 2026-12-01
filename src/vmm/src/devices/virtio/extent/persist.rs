@@ -5,17 +5,13 @@
 //! state, and what cladefs's `virtio_extent` saves of it (`virtio_extent::persist`, which says how
 //! the snapshot is taken and restored). A restore by a VMM of another protocol version is refused.
 
-use std::sync::Arc;
-
 use serde::{Deserialize, Serialize};
 use virtio_extent::protocol::{VIRTIO_EXTENT_F_DISK, VIRTIO_EXTENT_VERSION, check_version};
 
-use super::PrefaultGuestMemory;
 use super::device::{Extent, ExtentError, Making};
 use crate::devices::virtio::persist::{PersistError as VirtioStateError, VirtioDeviceState};
 use crate::snapshot::Persist;
 use crate::vmm_config::cladefs::CladefsDeviceConfig;
-use crate::vstate::vm::KvmVm;
 
 /// What a snapshot of its VM holds of an extent-store device. `device` serializes as a
 /// version-prefixed byte payload (`virtio_extent::persist::FORMAT`, doc-28, board 10058), so a
@@ -33,9 +29,6 @@ pub struct ExtentState {
 /// What restoring an extent-store device needs.
 #[derive(Debug)]
 pub struct ExtentConstructorArgs {
-    pub vm: Arc<KvmVm>,
-    /// Maps the window's pages for the guest ahead of its accesses, if given.
-    pub prefault: Option<Arc<dyn PrefaultGuestMemory>>,
     /// cladefs board 14666: its window, if its VM's restored pmem device of its ID, which the
     /// memory backend serves, is it, where that device's snapshot placed it.
     pub pmem_window: Option<super::PmemWindow>,
@@ -85,10 +78,7 @@ impl<'a> Persist<'a> for Extent {
         let config = CladefsDeviceConfig::from(&device.config);
         let making = Making::Restore(&device);
         let pmem_window = constructor_args.pmem_window;
-        let mut extent = Extent::make(constructor_args.vm, config, making, pmem_window)?;
-        if let Some(prefault) = constructor_args.prefault {
-            extent.set_prefault(prefault);
-        }
+        let mut extent = Extent::make(config, making, pmem_window)?;
         extent.restored(state.virtio_state.acked_features);
         Ok(extent)
     }

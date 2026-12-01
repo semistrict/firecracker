@@ -67,7 +67,6 @@ mod tests {
         "tag": "fxfs",
         "path_on_host": "/store",
         "capacity": 1073741824,
-        "dax_window_size": 67108864,
         "cladefsd_socket": "/cladefsd.sock"
     }"#;
 
@@ -80,7 +79,7 @@ mod tests {
             tag: "fxfs".into(),
             path_on_host: "/store".into(),
             capacity: 1 << 30,
-            dax_window_size: Some(64 << 20),
+            dax_window_size: None,
             dax_private_max_bytes: None,
             cladefsd_socket: "/cladefsd.sock".into(),
             cache_type: vmm::vmm_config::cladefs::CacheType::Writeback,

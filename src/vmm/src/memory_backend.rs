@@ -306,6 +306,11 @@ impl Drop for MemoryBackend {
 }
 
 impl MemoryBackend {
+    /// Whether this memory backend serves any non-guest-memory regions (i.e. pmem windows).
+    pub fn has_pmem(&self) -> bool {
+        self.regions.iter().any(|region| !region.guest_memory)
+    }
+
     /// Connects to the handler at `path`, hands it `regions` (each described for the handshake by
     /// the mapping beside it) and a new userfaultfd, and applies its maps until it is ready. Then
     /// reads its later messages on a thread of its own, under `filter`, the VMM thread's seccomp
@@ -773,7 +778,8 @@ fn apply_atomic_uffd(
             len: len as u64,
             mode: UFFDIO_WRITEPROTECT_MODE_WP,
         };
-        // SAFETY: UFFDIO_WRITEPROTECT on the unreachable staging range just registered for WP.
+        // SAFETY: `tmp` was just registered with `UFFDIO_REGISTER_MODE_WP` and is unreachable by
+        // any other thread before `mremap`.
         if unsafe { libc::ioctl(uffd.as_raw_fd(), UFFDIO_WRITEPROTECT as _, &mut wp) } < 0 {
             let err = io::Error::last_os_error();
             // SAFETY: `tmp` was just mapped with length `len`.

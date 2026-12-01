@@ -711,9 +711,6 @@ pub enum DevicePersistError {
     /// Extent-store device: {0}
     #[cfg(feature = "cladefs")]
     Extent(#[from] crate::devices::virtio::extent::persist::ExtentPersistError),
-    /// Cannot create the vCPU that maps extent-store devices' DAX windows for the guest: {0}
-    #[cfg(all(feature = "cladefs", target_arch = "x86_64"))]
-    ExtentPrefault(std::io::Error),
     /// Could not activate device: {0}
     DeviceActivation(#[from] ActivateError),
     /// Resource allocator error: {0}

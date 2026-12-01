@@ -689,21 +689,12 @@ impl<'a> Persist<'a> for PciDevices {
             )?
         }
 
-        // cladefs: each window where its BAR is, which the snapshot holds as the device's
-        // `window_addr` and the transport's BARs (TASK-267).
+        // cladefs: restore extent devices and hand over any memory-backed pmem windows.
         #[cfg(feature = "cladefs")]
         {
             use crate::devices::virtio::extent::Extent;
             use crate::devices::virtio::extent::persist::ExtentConstructorArgs;
 
-            let prefault = restored_extent_prefault(
-                constructor_args.vm,
-                constructor_args.vm_resources.machine_config.vcpu_count,
-                state
-                    .extent_devices
-                    .iter()
-                    .map(|extent| &extent.device_state),
-            )?;
             // cladefs board 14666: the restored pmem devices the memory backend serves that are
             // extent devices' windows, where their snapshots placed them.
             let pmem_windows = crate::devices::virtio::extent::pmem_windows(
@@ -716,8 +707,6 @@ impl<'a> Persist<'a> for PciDevices {
             for extent_state in &state.extent_devices {
                 let device = Arc::new(Mutex::new(Extent::restore(
                     ExtentConstructorArgs {
-                        vm: constructor_args.vm.clone(),
-                        prefault: prefault.clone(),
                         pmem_window: pmem_windows
                             .get(&extent_state.device_state.device.config.id)
                             .copied(),
@@ -778,30 +767,6 @@ impl<'a> Persist<'a> for PciDevices {
 
         Ok(pci_devices)
     }
-}
-
-/// cladefs: what maps the windows of extent-store devices restored from `states` for the guest as
-/// the extent daemon maps their pages, on x86-64: a vCPU of their own, as the VM booted with,
-/// whose ID follows the guest's `vcpu_count` vCPUs'; none if no device has a window, or elsewhere.
-#[cfg(feature = "cladefs")]
-fn restored_extent_prefault<'s>(
-    #[cfg_attr(not(target_arch = "x86_64"), allow(unused))] vm: &KvmVm,
-    #[cfg_attr(not(target_arch = "x86_64"), allow(unused))] vcpu_count: u16,
-    mut states: impl Iterator<Item = &'s crate::devices::virtio::extent::persist::ExtentState>,
-) -> Result<Option<Arc<dyn crate::devices::virtio::extent::PrefaultGuestMemory>>, DevicePersistError>
-{
-    if !states.any(|extent| extent.device.window_addr.is_some()) {
-        return Ok(None);
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        use crate::devices::virtio::extent::{KvmPrefault, PrefaultGuestMemory};
-        Ok(KvmPrefault::new(vm, u64::from(vcpu_count))
-            .map_err(DevicePersistError::ExtentPrefault)?
-            .map(|prefault| -> Arc<dyn PrefaultGuestMemory> { Arc::new(prefault) }))
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    Ok(None)
 }
 
 #[cfg(test)]

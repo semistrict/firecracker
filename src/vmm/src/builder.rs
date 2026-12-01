@@ -97,9 +97,6 @@ pub enum StartMicrovmError {
     /// Cannot create extent-store device: {0}
     #[cfg(feature = "cladefs")]
     CreateExtentDevice(#[from] crate::devices::virtio::extent::ExtentError),
-    /// Cannot create the vCPU that maps extent-store devices' DAX windows for the guest: {0}
-    #[cfg(all(feature = "cladefs", target_arch = "x86_64"))]
-    ExtentPrefault(io::Error),
     /// Extent-store devices attach over virtio-PCI alone: start Firecracker with --enable-pci
     #[cfg(feature = "cladefs")]
     ExtentDevicesNeedPci,
@@ -324,7 +321,6 @@ pub fn build_microvm_for_boot(
         &pmem_windows,
         event_manager,
         vm_resources.pci_enabled,
-        vm_resources.machine_config.vcpu_count,
     )?;
 
     if let Some(unix_vsock) = vm_resources.vsock.get() {
@@ -1059,7 +1055,6 @@ fn attach_extent_devices(
     pmem_windows: &HashMap<String, crate::devices::virtio::extent::PmemWindow>,
     event_manager: &mut EventManager,
     pci_enabled: bool,
-    vcpu_count: u16,
 ) -> Result<(), StartMicrovmError> {
     use crate::devices::virtio::extent::Extent;
 
@@ -1069,28 +1064,13 @@ fn attach_extent_devices(
     if !pci_enabled {
         return Err(StartMicrovmError::ExtentDevicesNeedPci);
     }
-    let kvm_vm = vm.as_kvm().ok_or(AttachDeviceError::NotSupported)?;
-    #[cfg(target_arch = "x86_64")]
-    let mut prefault = None;
+    let _kvm_vm = vm.as_kvm().ok_or(AttachDeviceError::NotSupported)?;
     let mut windows = Vec::new();
     for config in configs {
         let id = config.id.clone();
         let pmem_window = pmem_windows.get(&id).copied();
         windows.extend(pmem_window.map(|window| format!("{:#x}", window.start)));
-        #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
-        let mut extent = Extent::new(kvm_vm.clone(), config.clone(), pmem_window)?;
-        #[cfg(target_arch = "x86_64")]
-        if config.dax_window_size.is_some() {
-            use crate::devices::virtio::extent::KvmPrefault;
-            if prefault.is_none() {
-                let made = KvmPrefault::new(kvm_vm, u64::from(vcpu_count))
-                    .map_err(StartMicrovmError::ExtentPrefault)?;
-                prefault = Some(made.map(Arc::new));
-            }
-            if let Some(Some(prefault)) = &prefault {
-                extent.set_prefault(prefault.clone());
-            }
-        }
+        let extent = Extent::new(config.clone(), pmem_window)?;
         let device = Arc::new(Mutex::new(extent));
         device_manager.attach_boot_virtio_device(vm, id, device, cmdline, event_manager, false)?;
     }
