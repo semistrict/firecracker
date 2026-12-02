@@ -1064,13 +1064,14 @@ fn attach_extent_devices(
     if !pci_enabled {
         return Err(StartMicrovmError::ExtentDevicesNeedPci);
     }
-    let _kvm_vm = vm.as_kvm().ok_or(AttachDeviceError::NotSupported)?;
+    let kvm_vm = vm.as_kvm().ok_or(AttachDeviceError::NotSupported)?;
+    let memory_backend = kvm_vm.memory_backend().cloned();
     let mut windows = Vec::new();
     for config in configs {
         let id = config.id.clone();
         let pmem_window = pmem_windows.get(&id).copied();
         windows.extend(pmem_window.map(|window| format!("{:#x}", window.start)));
-        let extent = Extent::new(config.clone(), pmem_window)?;
+        let extent = Extent::new(config.clone(), pmem_window, memory_backend.clone())?;
         let device = Arc::new(Mutex::new(extent));
         device_manager.attach_boot_virtio_device(vm, id, device, cmdline, event_manager, false)?;
     }

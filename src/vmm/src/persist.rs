@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use userfaultfd::{FeatureFlags, Uffd, UffdBuilder};
+use vm_memory::{Address, GuestMemoryRegion};
 use vmm_sys_util::sock_ctrl_msg::ScmSocket;
 
 #[cfg(target_arch = "aarch64")]
@@ -22,9 +23,9 @@ use crate::arch::aarch64::vcpu::get_manufacturer_id_from_host;
 use crate::builder::{self, BuildMicrovmFromSnapshotError};
 use crate::cpu_config::templates::StaticCpuTemplate;
 #[cfg(target_arch = "x86_64")]
-use crate::cpu_config::x86_64::cpuid::CpuidTrait;
-#[cfg(target_arch = "x86_64")]
 use crate::cpu_config::x86_64::cpuid::common::get_vendor_id_from_host;
+#[cfg(target_arch = "x86_64")]
+use crate::cpu_config::x86_64::cpuid::CpuidTrait;
 use crate::device_manager::{DevicePersistError, DevicesState};
 use crate::devices::virtio::pmem::device::{BackendPmem, PmemError};
 // Re-exported so external crates inspecting a `MicrovmState` snapshot can match on the
@@ -35,10 +36,6 @@ use crate::memory_backend::{self, MemoryBackend};
 use crate::resources::VmResources;
 use crate::seccomp::BpfThreadMap;
 mod legacy_v12;
-pub use legacy_v12::{
-    SNAPSHOT_VERSION_V12, load_microvm_state, needs_v13, save_microvm_state,
-};
-pub(crate) use legacy_v12::get_microvm_state_format_version;
 use crate::utils::u64_to_usize;
 use crate::vmm_config::boot_source::BootSourceConfig;
 use crate::vmm_config::instance_info::InstanceInfo;
@@ -51,7 +48,9 @@ use crate::vstate::memory::{
 };
 use crate::vstate::vcpu::{VcpuSendEventError, VcpuState};
 use crate::vstate::vm::{VmError, VmState};
-use crate::{EventManager, Vmm, vstate};
+use crate::{vstate, EventManager, Vmm};
+pub(crate) use legacy_v12::get_microvm_state_format_version;
+pub use legacy_v12::{load_microvm_state, needs_v13, save_microvm_state, SNAPSHOT_VERSION_V12};
 
 /// Holds information related to the VM that is not part of VmState.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
@@ -137,6 +136,10 @@ pub struct GuestRegionUffdMapping {
     /// contents after it, in the order given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pmem_id: Option<String>,
+    /// Starting guest physical address of a guest memory region (for direct commit virtqueues);
+    /// none for pmem regions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_phys_addr: Option<u64>,
 }
 
 /// Errors related to saving and restoring Microvm state.
@@ -856,6 +859,7 @@ fn describe_pmem(
                 page_size: HugePageConfig::None.page_size(),
                 page_size_kib: HugePageConfig::None.page_size(),
                 pmem_id: Some((*id).to_string()),
+                guest_phys_addr: None,
             };
             offset += memory.mmap.mmap_len;
             mapping
@@ -880,6 +884,7 @@ fn create_guest_memory(
             page_size: huge_pages.page_size(),
             page_size_kib: huge_pages.page_size(),
             pmem_id: None,
+            guest_phys_addr: Some(mem_region.start_addr().raw_value()),
         });
         offset += mem_region.size() as u64;
     }
@@ -947,14 +952,13 @@ mod tests {
     use vmm_sys_util::tempfile::TempFile;
 
     use super::*;
-    use crate::Vmm;
     #[cfg(target_arch = "x86_64")]
     use crate::builder::tests::insert_vmclock_device;
     #[cfg(target_arch = "x86_64")]
     use crate::builder::tests::insert_vmgenid_device;
     use crate::builder::tests::{
-        CustomBlockConfig, default_kernel_cmdline, default_vmm, insert_balloon_device,
-        insert_block_devices, insert_net_device, insert_vsock_device,
+        default_kernel_cmdline, default_vmm, insert_balloon_device, insert_block_devices,
+        insert_net_device, insert_vsock_device, CustomBlockConfig,
     };
     #[cfg(target_arch = "aarch64")]
     use crate::construct_kvm_mpidrs;
@@ -964,6 +968,7 @@ mod tests {
     use crate::vmm_config::net::NetworkInterfaceConfig;
     use crate::vmm_config::vsock::tests::default_config;
     use crate::vstate::memory::{GuestMemoryRegionState, GuestRegionType};
+    use crate::Vmm;
 
     fn default_vmm_with_devices() -> Vmm {
         let mut event_manager = EventManager::new().expect("Cannot create EventManager");
@@ -1100,6 +1105,7 @@ mod tests {
                 page_size: HugePageConfig::None.page_size(),
                 page_size_kib: HugePageConfig::None.page_size(),
                 pmem_id: None,
+                guest_phys_addr: None,
             },
             GuestRegionUffdMapping {
                 base_host_virt_addr: 0x100000,
@@ -1108,6 +1114,7 @@ mod tests {
                 page_size: HugePageConfig::Hugetlbfs2M.page_size(),
                 page_size_kib: HugePageConfig::Hugetlbfs2M.page_size(),
                 pmem_id: None,
+                guest_phys_addr: None,
             },
         ];
 
