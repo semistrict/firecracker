@@ -119,6 +119,27 @@ impl VirtioPciCommonConfig {
         }
     }
 
+    /// Returns true if a common-config write at `offset` with `data` will change queue 0's
+    /// effective MSI-X vector (accounting for out-of-range -> `VIRTQ_MSI_NO_VECTOR`).
+    #[cfg(feature = "cladefs")]
+    pub(crate) fn will_change_q0_msix_vector(&self, offset: u64, data: &[u8]) -> bool {
+        if offset != QUEUE_MSIX_VECTOR || data.len() != 2 || self.queue_select != 0 {
+            return false;
+        }
+        let msix_queues = self.msix_queues.lock().expect("Poisoned lock");
+        let Some(&old_vec) = msix_queues.first() else {
+            return false;
+        };
+        let nr_vectors = msix_queues.len() + 1;
+        let raw = LittleEndian::read_u16(data);
+        let new_vec = if (raw as usize) < nr_vectors {
+            raw
+        } else {
+            VIRTQ_MSI_NO_VECTOR
+        };
+        new_vec != old_vec
+    }
+
     fn read_common_config_byte(&self, offset: u64) -> u8 {
         // The driver is only allowed to do aligned, properly sized access.
         match offset {

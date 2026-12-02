@@ -362,8 +362,17 @@ impl MsixConfig {
         // this is safe because if the entry is masked (starts masked as per spec)
         // in the table then it won't be triggered.
         let enabled = self.enabled && !self.masked && !table_entry.masked();
-        if enabled && let Err(e) = self.vectors.update(index, table_entry, self.sbdf) {
-            error!("Failed updating vector: {:?}", e);
+        if enabled {
+            if let Err(e) = self.vectors.update(index, table_entry, self.sbdf) {
+                error!("Failed updating vector: {:?}", e);
+            }
+        } else if !old_entry.masked() && table_entry.masked() && self.enabled && !self.masked {
+            // Unregister KVM irqfd while per-vector masked so out-of-process writers (such as
+            // cladefsd's direct commit virtqueue) accumulate pending notifications on the eventfd
+            // instead of injecting masked interrupts.
+            if let Err(e) = self.vectors.disable_vector(index) {
+                error!("Failed disabling masked vector: {:?}", e);
+            }
         }
 
         // After the MSI-X table entry has been updated, it is necessary to
@@ -385,7 +394,7 @@ impl MsixConfig {
     }
 
     /// Read a pending bit array entry
-    pub fn read_pba(&self, offset: u64, data: &mut [u8]) {
+    pub fn read_pba(&mut self, offset: u64, data: &mut [u8]) {
         let index: usize = (offset / MSIX_PBA_ENTRIES_MODULO) as usize;
         let modulo_offset = offset % MSIX_PBA_ENTRIES_MODULO;
 
@@ -393,6 +402,25 @@ impl MsixConfig {
             warn!("msi-x: invalid PBA entry index {index}");
             data.fill(0xff);
             return;
+        }
+
+        // Reconcile any out-of-process eventfd notifications queued on masked vectors in this
+        // PBA qword (whose KVM irqfds are unregistered while masked) so live PBA reads reflect
+        // pending completions immediately.
+        let base_vec = index * (BITS_PER_PBA_ENTRY as usize);
+        let end_vec = (base_vec + (BITS_PER_PBA_ENTRY as usize)).min(self.table_entries.len());
+        for vec_idx in base_vec..end_vec {
+            if self.enabled
+                && (self.masked || self.table_entries[vec_idx].masked())
+                && self
+                    .vectors
+                    .notifier(vec_idx)
+                    .is_some_and(|evt| matches!(evt.read(), Ok(n) if n > 0))
+            {
+                // `vec_idx < table_entries.len() <= MAX_MSIX_VECTORS_PER_DEVICE` fits in u16.
+                #[allow(clippy::cast_possible_truncation)]
+                self.set_pba_bit(vec_idx as u16, false);
+            }
         }
 
         match data.len() {
@@ -894,7 +922,7 @@ mod tests {
 
     #[test]
     fn test_pba_read_too_big() {
-        let config = MsixConfig::new(msix_vector_group(2), PciSBDF::from(0x42));
+        let mut config = MsixConfig::new(msix_vector_group(2), PciSBDF::from(0x42));
         let mut buffer = [0u8; 16];
 
         config.read_pba(0, &mut buffer);
@@ -903,7 +931,7 @@ mod tests {
 
     #[test]
     fn test_pba_invalid_offset() {
-        let config = MsixConfig::new(msix_vector_group(2), PciSBDF::from(0x42));
+        let mut config = MsixConfig::new(msix_vector_group(2), PciSBDF::from(0x42));
         let mut buffer = [0u8; 8];
 
         // Past the end of the PBA array

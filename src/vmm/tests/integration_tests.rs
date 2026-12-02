@@ -16,11 +16,11 @@ use std::time::Duration;
 
 use vmm::builder::build_and_boot_microvm;
 use vmm::devices::virtio::block::CacheType;
-use vmm::memory_backend::{Entry, FromHandler, ToHandler, recv_frame, send_frame};
+use vmm::memory_backend::{recv_frame, send_frame, Entry, FromHandler, ToHandler};
 use vmm::persist::{
-    GuestMemoryFromFileError, GuestRegionUffdMapping, MicrovmState, MicrovmStateError,
-    RestoreFromSnapshotError, RestoreFromSnapshotGuestMemoryError, VirtioDevicesState, VmInfo,
-    load_microvm_state, snapshot_state_sanity_check,
+    load_microvm_state, snapshot_state_sanity_check, GuestMemoryFromFileError,
+    GuestRegionUffdMapping, MicrovmState, MicrovmStateError, RestoreFromSnapshotError,
+    RestoreFromSnapshotGuestMemoryError, VirtioDevicesState, VmInfo,
 };
 use vmm::resources::VmResources;
 use vmm::rpc_interface::{
@@ -275,8 +275,9 @@ fn verify_create_snapshot(
     vmm.lock().unwrap().stop(FcExitCode::Ok);
 
     // Check that we can deserialize the microVM state from `snapshot_file`.
-    let restored_microvm_state: MicrovmState =
-        load_microvm_state(&mut snapshot_file.as_file()).unwrap().data;
+    let restored_microvm_state: MicrovmState = load_microvm_state(&mut snapshot_file.as_file())
+        .unwrap()
+        .data;
 
     assert_eq!(restored_microvm_state.vm_info, vm_info);
 
@@ -448,7 +449,9 @@ fn get_microvm_state_from_snapshot(pci_enabled: bool) -> MicrovmState {
 
     // Deserialize the microVM state.
     snapshot_file.as_file().seek(SeekFrom::Start(0)).unwrap();
-    load_microvm_state(&mut snapshot_file.as_file()).unwrap().data
+    load_microvm_state(&mut snapshot_file.as_file())
+        .unwrap()
+        .data
 }
 
 fn verify_load_snap_disallowed_after_boot_resources(res: VmmAction, res_name: &str) {
@@ -982,6 +985,11 @@ impl MappingsHandler {
                         shared.lock().unwrap().answers.push((id, false))
                     }
                     ToHandler::Handshake { .. } => panic!("a second handshake"),
+                    ToHandler::AttachCommitQueue { .. }
+                    | ToHandler::SyncCommitQueue { .. }
+                    | ToHandler::DetachCommitQueue { .. } => {
+                        panic!("unexpected commit queue control message in UFFD mock")
+                    }
                 }
             }
             if copier.as_ref().is_some_and(|c| c.is_finished()) {

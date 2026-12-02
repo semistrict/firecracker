@@ -101,6 +101,14 @@ impl MsixVectorGroup {
         Ok(())
     }
 
+    /// Disable a single MSI-X vector without rewriting GSI routes.
+    pub fn disable_vector(&self, index: usize) -> Result<(), InterruptError> {
+        self.vectors
+            .get(index)
+            .ok_or(InterruptError::InvalidVectorIndex(index))?
+            .disable(&self.vm.common.fd)
+    }
+
     /// Trigger an interrupt for a vector in the group
     pub fn trigger(&self, index: usize) -> Result<(), InterruptError> {
         self.notifier(index)

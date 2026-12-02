@@ -50,6 +50,7 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -107,6 +108,40 @@ pub enum ToHandler {
     /// Device state is saved and the vCPUs paused: persist guest memory, answering
     /// [`FromHandler::Persisted`].
     Persist,
+    /// Attach a direct `F_DISK` commit virtqueue (queue 0, `F_COMMIT_VQ`) for pmem region
+    /// `device`. Carries `[kick_fd, call_fd]` via `SCM_RIGHTS`.
+    AttachCommitQueue {
+        /// Request ID matched by the handler's reply.
+        id: u64,
+        /// The pmem/extent device ID.
+        device: String,
+        /// Queue size (power of 2).
+        size: u16,
+        /// Guest physical address of the descriptor table.
+        desc_table: u64,
+        /// Guest physical address of the available ring.
+        avail_ring: u64,
+        /// Guest physical address of the used ring.
+        used_ring: u64,
+        /// Initial next available ring index.
+        next_avail: u16,
+        /// Initial next used ring index.
+        next_used: u16,
+    },
+    /// Drain pending entries on `device`'s commit virtqueue and return its ring indices.
+    SyncCommitQueue {
+        /// Request ID matched by the handler's reply.
+        id: u64,
+        /// The pmem/extent device ID.
+        device: String,
+    },
+    /// Drain and detach `device`'s commit virtqueue.
+    DetachCommitQueue {
+        /// Request ID matched by the handler's reply.
+        id: u64,
+        /// The pmem/extent device ID.
+        device: String,
+    },
 }
 
 /// What the handler sends Firecracker.
@@ -128,6 +163,33 @@ pub enum FromHandler {
     Persisted {
         /// What `/snapshot/create` returns.
         result: serde_json::Value,
+    },
+    /// Direct commit virtqueue attached.
+    CommitQueueAttached {
+        /// Request ID.
+        id: u64,
+    },
+    /// Direct commit virtqueue attach, sync, or detach refused.
+    CommitQueueRefused {
+        /// Request ID.
+        id: u64,
+        /// Reason.
+        error: String,
+    },
+    /// Direct commit virtqueue synced or detached.
+    CommitQueueState {
+        /// Request ID.
+        id: u64,
+        /// Current next available ring index.
+        next_avail: u16,
+        /// Current next used ring index.
+        next_used: u16,
+        /// Guest physical pages written outside KVM (e.g. `VqCommitResp`) since last sync/attach.
+        #[serde(default)]
+        dirty_pages: Vec<u64>,
+        /// True if the dirty response-page tracker overflowed its cap; VMM must mark all RAM dirty.
+        #[serde(default)]
+        dirty_all: bool,
     },
 }
 
@@ -267,6 +329,25 @@ pub struct Region {
     pub memory: Arc<dyn std::fmt::Debug + Send + Sync>,
 }
 
+/// Reply from the handler for a direct commit virtqueue control message.
+#[derive(Debug)]
+enum CommitQueueReply {
+    Attached {
+        id: u64,
+    },
+    Refused {
+        id: u64,
+        error: String,
+    },
+    State {
+        id: u64,
+        next_avail: u16,
+        next_used: u16,
+        dirty_pages: Vec<u64>,
+        dirty_all: bool,
+    },
+}
+
 /// A connected `Mappings` memory backend.
 #[derive(Debug)]
 pub struct MemoryBackend {
@@ -276,6 +357,10 @@ pub struct MemoryBackend {
     regions: Vec<Region>,
     /// What the reader passes the VMM thread: a persist's result.
     persisted: Mutex<Receiver<serde_json::Value>>,
+    /// Serializes commit-queue control RPCs and receives their replies from `Reader`.
+    commit_queue_rpc: Mutex<Receiver<CommitQueueReply>>,
+    /// Monotonic request ID for commit-queue control RPCs.
+    next_commit_queue_id: AtomicU64,
     /// Whether a snapshot is being made, while guest memory's regions may be remapped.
     persisting: Mutex<bool>,
     /// Each region's lazy entries, by index: what of guest memory may be remapped while the guest
@@ -335,6 +420,7 @@ impl MemoryBackend {
             &[uffd.as_raw_fd()],
         )?;
         let (persisted_tx, persisted) = mpsc::channel();
+        let (commit_queue_tx, commit_queue_rx) = mpsc::channel();
         let lazy = Mutex::new(regions.iter().map(|_| LazyRanges::default()).collect());
         let stop_watch =
             Arc::new(EventFd::new(libc::EFD_NONBLOCK).map_err(MemoryBackendError::Io)?);
@@ -361,6 +447,8 @@ impl MemoryBackend {
             writer: Mutex::new(stream.try_clone().map_err(MemoryBackendError::Io)?),
             regions,
             persisted: Mutex::new(persisted),
+            commit_queue_rpc: Mutex::new(commit_queue_rx),
+            next_commit_queue_id: AtomicU64::new(1),
             persisting: Mutex::new(true),
             lazy,
             stop_watch: Arc::clone(&stop_watch),
@@ -370,6 +458,7 @@ impl MemoryBackend {
             stream,
             uffd,
             persisted: persisted_tx,
+            commit_queue: commit_queue_tx,
         };
         // The maps before it applied, the next message must say the handler is ready.
         match reader.next()? {
@@ -419,6 +508,113 @@ impl MemoryBackend {
 
     fn send(&self, message: &ToHandler) -> Result<(), MemoryBackendError> {
         send_frame(&self.writer.lock().expect("Poisoned lock"), message, &[])
+    }
+
+    fn send_with_fds(
+        &self,
+        message: &ToHandler,
+        fds: &[RawFd],
+    ) -> Result<(), MemoryBackendError> {
+        send_frame(&self.writer.lock().expect("Poisoned lock"), message, fds)
+    }
+
+    /// Attaches a direct `F_DISK` commit virtqueue (queue 0) for pmem device `device` by passing
+    /// its KVM `kick_fd` (`ioeventfd`) and `call_fd` (`irqfd`) to the handler.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attach_commit_queue(
+        &self,
+        device: &str,
+        size: u16,
+        desc_table: u64,
+        avail_ring: u64,
+        used_ring: u64,
+        next_avail: u16,
+        next_used: u16,
+        kick_fd: RawFd,
+        call_fd: RawFd,
+    ) -> Result<(), MemoryBackendError> {
+        let rx = self.commit_queue_rpc.lock().expect("Poisoned lock");
+        let id = self.next_commit_queue_id.fetch_add(1, Ordering::Relaxed);
+        self.send_with_fds(
+            &ToHandler::AttachCommitQueue {
+                id,
+                device: device.to_owned(),
+                size,
+                desc_table,
+                avail_ring,
+                used_ring,
+                next_avail,
+                next_used,
+            },
+            &[kick_fd, call_fd],
+        )?;
+        match rx.recv().map_err(|_| MemoryBackendError::Gone)? {
+            CommitQueueReply::Attached { id: got } if got == id => Ok(()),
+            CommitQueueReply::Refused { id: got, error } if got == id => {
+                Err(MemoryBackendError::Refused(error))
+            }
+            other => Err(MemoryBackendError::Refused(format!(
+                "unexpected commit queue attach reply: {other:?}"
+            ))),
+        }
+    }
+
+    /// Drains any pending entries on `device`'s direct commit virtqueue and returns its
+    /// `(next_avail, next_used, dirty_pages, dirty_all)` without detaching.
+    pub fn sync_commit_queue(
+        &self,
+        device: &str,
+    ) -> Result<(u16, u16, Vec<u64>, bool), MemoryBackendError> {
+        let rx = self.commit_queue_rpc.lock().expect("Poisoned lock");
+        let id = self.next_commit_queue_id.fetch_add(1, Ordering::Relaxed);
+        self.send(&ToHandler::SyncCommitQueue {
+            id,
+            device: device.to_owned(),
+        })?;
+        match rx.recv().map_err(|_| MemoryBackendError::Gone)? {
+            CommitQueueReply::State {
+                id: got,
+                next_avail,
+                next_used,
+                dirty_pages,
+                dirty_all,
+            } if got == id => Ok((next_avail, next_used, dirty_pages, dirty_all)),
+            CommitQueueReply::Refused { id: got, error } if got == id => {
+                Err(MemoryBackendError::Refused(error))
+            }
+            other => Err(MemoryBackendError::Refused(format!(
+                "unexpected commit queue sync reply: {other:?}"
+            ))),
+        }
+    }
+
+    /// Drains and detaches `device`'s direct commit virtqueue, returning its
+    /// `(next_avail, next_used, dirty_pages, dirty_all)`.
+    pub fn detach_commit_queue(
+        &self,
+        device: &str,
+    ) -> Result<(u16, u16, Vec<u64>, bool), MemoryBackendError> {
+        let rx = self.commit_queue_rpc.lock().expect("Poisoned lock");
+        let id = self.next_commit_queue_id.fetch_add(1, Ordering::Relaxed);
+        self.send(&ToHandler::DetachCommitQueue {
+            id,
+            device: device.to_owned(),
+        })?;
+        match rx.recv().map_err(|_| MemoryBackendError::Gone)? {
+            CommitQueueReply::State {
+                id: got,
+                next_avail,
+                next_used,
+                dirty_pages,
+                dirty_all,
+            } if got == id => Ok((next_avail, next_used, dirty_pages, dirty_all)),
+            CommitQueueReply::Refused { id: got, error } if got == id => {
+                Err(MemoryBackendError::Refused(error))
+            }
+            other => Err(MemoryBackendError::Refused(format!(
+                "unexpected commit queue detach reply: {other:?}"
+            ))),
+        }
     }
 
     /// Checks `entries` against region `region`, whose lazy ranges are `lazy`, with `fds`
@@ -527,6 +723,7 @@ struct Reader {
     stream: UnixStream,
     uffd: Uffd,
     persisted: Sender<serde_json::Value>,
+    commit_queue: Sender<CommitQueueReply>,
 }
 
 impl Reader {
@@ -579,6 +776,45 @@ impl Reader {
             match self.next() {
                 Ok(FromHandler::Persisted { result }) => {
                     if self.persisted.send(result).is_err() {
+                        break MemoryBackendError::Gone;
+                    }
+                }
+                Ok(FromHandler::CommitQueueAttached { id }) => {
+                    if self
+                        .commit_queue
+                        .send(CommitQueueReply::Attached { id })
+                        .is_err()
+                    {
+                        break MemoryBackendError::Gone;
+                    }
+                }
+                Ok(FromHandler::CommitQueueRefused { id, error }) => {
+                    if self
+                        .commit_queue
+                        .send(CommitQueueReply::Refused { id, error })
+                        .is_err()
+                    {
+                        break MemoryBackendError::Gone;
+                    }
+                }
+                Ok(FromHandler::CommitQueueState {
+                    id,
+                    next_avail,
+                    next_used,
+                    dirty_pages,
+                    dirty_all,
+                }) => {
+                    if self
+                        .commit_queue
+                        .send(CommitQueueReply::State {
+                            id,
+                            next_avail,
+                            next_used,
+                            dirty_pages,
+                            dirty_all,
+                        })
+                        .is_err()
+                    {
                         break MemoryBackendError::Gone;
                     }
                 }

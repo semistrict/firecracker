@@ -1111,12 +1111,77 @@ impl PciDevice for VirtioPciDevice {
     fn write_bar(&mut self, _base: u64, offset: u64, data: &[u8]) -> Option<Arc<Barrier>> {
         match offset {
             o if o < u64::from(COMMON_CONFIG_BAR_OFFSET + COMMON_CONFIG_SIZE) => {
+                let common_off = o - u64::from(COMMON_CONFIG_BAR_OFFSET);
+                #[cfg(feature = "cladefs")]
+                let mut detached_for_vec = false;
+                #[cfg(feature = "cladefs")]
+                let mut vec_detach_failed = false;
+                #[cfg(feature = "cladefs")]
+                if self.device_activated.load(Ordering::SeqCst)
+                    && self
+                        .common_config
+                        .will_change_q0_msix_vector(common_off, data)
+                {
+                    // Detach BEFORE publishing the new vector so `reconcile_commit_queue` drains
+                    // and reconciles the OLD vector's eventfd into the OLD vector's PBA bit.
+                    let mut locked = self.device.lock().unwrap();
+                    if let Some(extent) = locked
+                        .as_mut_any()
+                        .downcast_mut::<crate::devices::virtio::extent::Extent>()
+                    {
+                        match extent.detach_commit_queue_for_vector_change() {
+                            Ok(was_attached) => detached_for_vec = was_attached,
+                            Err(err) => {
+                                error!(
+                                    "extent device {}: detaching commit queue for MSI-X vector \
+                                     update: {err}",
+                                    extent.config().id
+                                );
+                                vec_detach_failed = true;
+                                self.common_config.driver_status |= DEVICE_NEEDS_RESET;
+                                if let Some(interrupt) = &self.virtio_interrupt {
+                                    let _ = interrupt.trigger(VirtioInterruptType::Config);
+                                }
+                            }
+                        }
+                    }
+                }
+                #[cfg(feature = "cladefs")]
+                if !vec_detach_failed {
+                    self.common_config.write(
+                        common_off,
+                        data,
+                        self.device.clone(),
+                        self.device_activated.load(Ordering::SeqCst),
+                    );
+                }
+                #[cfg(not(feature = "cladefs"))]
                 self.common_config.write(
-                    o - u64::from(COMMON_CONFIG_BAR_OFFSET),
+                    common_off,
                     data,
                     self.device.clone(),
                     self.device_activated.load(Ordering::SeqCst),
-                )
+                );
+                #[cfg(feature = "cladefs")]
+                if detached_for_vec && self.device_activated.load(Ordering::SeqCst) {
+                    let mut locked = self.device.lock().unwrap();
+                    if let Some(extent) = locked
+                        .as_mut_any()
+                        .downcast_mut::<crate::devices::virtio::extent::Extent>()
+                    {
+                        if let Err(err) = extent.attach_commit_queue_after_vector_change() {
+                            error!(
+                                "extent device {}: re-attaching commit queue after MSI-X vector \
+                                 update: {err}",
+                                extent.config().id
+                            );
+                            self.common_config.driver_status |= DEVICE_NEEDS_RESET;
+                            if let Some(interrupt) = &self.virtio_interrupt {
+                                let _ = interrupt.trigger(VirtioInterruptType::Config);
+                            }
+                        }
+                    }
+                }
             }
             o if (u64::from(ISR_CONFIG_BAR_OFFSET)
                 ..u64::from(ISR_CONFIG_BAR_OFFSET + ISR_CONFIG_SIZE))

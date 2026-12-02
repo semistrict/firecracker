@@ -630,7 +630,7 @@ impl Vmm {
                 let released = self
                     .device_manager
                     .with_virtio_device(&id, |extent: &mut devices::virtio::extent::Extent| {
-                        extent.is_cell_released()
+                        extent.blocks_resume()
                     })?;
                 if released {
                     return Err(VmmError::ExtentCellReleased(id));

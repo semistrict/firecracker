@@ -5,13 +5,21 @@
 //! state, and what cladefs's `virtio_extent` saves of it (`virtio_extent::persist`, which says how
 //! the snapshot is taken and restored). A restore by a VMM of another protocol version is refused.
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
-use virtio_extent::protocol::{VIRTIO_EXTENT_F_DISK, VIRTIO_EXTENT_VERSION, check_version};
+use virtio_extent::protocol::{
+    check_version, VIRTIO_EXTENT_COMMIT_VQ_SIZE, VIRTIO_EXTENT_F_COMMIT_VQ, VIRTIO_EXTENT_F_DISK,
+    VIRTIO_EXTENT_VERSION,
+};
 
 use super::device::{Extent, ExtentError, Making};
+use crate::devices::virtio::device::VirtioDeviceType;
 use crate::devices::virtio::persist::{PersistError as VirtioStateError, VirtioDeviceState};
+use crate::memory_backend::MemoryBackend;
 use crate::snapshot::Persist;
 use crate::vmm_config::cladefs::CladefsDeviceConfig;
+use crate::vstate::memory::GuestMemoryMmap;
 
 /// What a snapshot of its VM holds of an extent-store device. `device` serializes as a
 /// version-prefixed byte payload (`virtio_extent::persist::FORMAT`, doc-28, board 10058), so a
@@ -28,10 +36,14 @@ pub struct ExtentState {
 
 /// What restoring an extent-store device needs.
 #[derive(Debug)]
-pub struct ExtentConstructorArgs {
+pub struct ExtentConstructorArgs<'a> {
+    /// Guest memory for restoring queue 0 (`F_COMMIT_VQ`), if present.
+    pub mem: &'a GuestMemoryMmap,
     /// cladefs board 14666: its window, if its VM's restored pmem device of its ID, which the
     /// memory backend serves, is it, where that device's snapshot placed it.
     pub pmem_window: Option<super::PmemWindow>,
+    /// The VM's memory backend, if any (for re-attaching queue 0 on activation).
+    pub memory_backend: Option<Arc<MemoryBackend>>,
 }
 
 /// Errors restoring an extent-store device.
@@ -45,7 +57,7 @@ pub enum ExtentPersistError {
 
 impl<'a> Persist<'a> for Extent {
     type State = ExtentState;
-    type ConstructorArgs = ExtentConstructorArgs;
+    type ConstructorArgs = ExtentConstructorArgs<'a>;
     type Error = ExtentPersistError;
 
     /// The device's state, once [`Extent::take_snapshot`] took the snapshot of its store, as
@@ -63,14 +75,25 @@ impl<'a> Persist<'a> for Extent {
         state: &Self::State,
     ) -> Result<Self, Self::Error> {
         check_version(state.protocol).map_err(ExtentError::from)?;
-        if !state.virtio_state.queues.is_empty() {
+        let has_commit_vq =
+            (state.virtio_state.avail_features & (1u64 << VIRTIO_EXTENT_F_COMMIT_VQ)) != 0;
+        let restored_queues = if has_commit_vq {
+            state.virtio_state.build_queues_checked(
+                constructor_args.mem,
+                VirtioDeviceType::Extent,
+                1,
+                VIRTIO_EXTENT_COMMIT_VQ_SIZE,
+            )?
+        } else if !state.virtio_state.queues.is_empty() {
             return Err(VirtioStateError::QueueConstruction(
                 crate::devices::virtio::queue::QueueError::InvalidSize(
                     u16::try_from(state.virtio_state.queues.len()).unwrap_or(u16::MAX),
                 ),
             )
             .into());
-        }
+        } else {
+            Vec::new()
+        };
         // cladefs: `VIRTIO_EXTENT_F_DISK` lives in `virtio_state.avail_features` rather than the
         // frozen V3 `virtio_extent::persist::State`, so restore `disk` from the feature bit.
         let mut device = state.device.clone();
@@ -78,7 +101,13 @@ impl<'a> Persist<'a> for Extent {
         let config = CladefsDeviceConfig::from(&device.config);
         let making = Making::Restore(&device);
         let pmem_window = constructor_args.pmem_window;
-        let mut extent = Extent::make(config, making, pmem_window)?;
+        let mut extent = Extent::make(
+            config,
+            making,
+            pmem_window,
+            constructor_args.memory_backend,
+            Some(restored_queues),
+        )?;
         extent.restored(state.virtio_state.acked_features);
         Ok(extent)
     }
@@ -86,8 +115,8 @@ impl<'a> Persist<'a> for Extent {
 
 #[cfg(test)]
 mod tests {
-    use virtio_extent::CacheType;
     use virtio_extent::persist::{ConfigState, MappingContentsState, MappingState, State};
+    use virtio_extent::CacheType;
 
     use super::*;
     use crate::devices::virtio::device::VirtioDeviceType;
