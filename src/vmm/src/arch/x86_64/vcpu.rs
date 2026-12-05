@@ -680,6 +680,43 @@ impl KvmVcpu {
         self.fd.set_tsc_khz(tsc_freq).map_err(SetTscError)
     }
 
+    /// Restores a chunk of saved MSRs via `KVM_SET_MSRS`, skipping any zero-valued MSR that the
+    /// target host KVM does not report in `self.msrs_to_save` (for example `MSR_IA32_SPEC_CTRL` or
+    /// `MSR_IA32_XSS` saved with value `0` on a newer CPU generation when migrating a portable CPU
+    /// template VM onto an older generation).
+    ///
+    /// Non-zero MSRs unsupported by the target host, as well as any MSR that the target host
+    /// claims to support yet rejects, fail hard with [`KvmVcpuError::VcpuSetMsrsIncomplete`].
+    fn restore_msr_chunk(&self, msrs: &Msrs) -> Result<(), KvmVcpuError> {
+        let mut remaining = msrs.as_slice();
+        while !remaining.is_empty() {
+            let nmsrs = if remaining.len() == msrs.as_slice().len() {
+                self.fd.set_msrs(msrs).map_err(KvmVcpuError::VcpuSetMsrs)?
+            } else {
+                let tail = Msrs::from_entries(remaining)?;
+                self.fd.set_msrs(&tail).map_err(KvmVcpuError::VcpuSetMsrs)?
+            };
+            if nmsrs >= remaining.len() {
+                return Ok(());
+            }
+            let failed = remaining[nmsrs];
+            if failed.data == 0 && !self.msrs_to_save.contains(&failed.index) {
+                warn!(
+                    "Skipping unsupported zero-valued MSR {:#x} during snapshot restore.",
+                    failed.index
+                );
+                remaining = &remaining[nmsrs + 1..];
+            } else {
+                error!(
+                    "Failed to restore MSR {:#x} (value={:#x}) during snapshot restore.",
+                    failed.index, failed.data
+                );
+                return Err(KvmVcpuError::VcpuSetMsrsIncomplete);
+            }
+        }
+        Ok(())
+    }
+
     /// Use provided state to populate KVM internal state.
     pub fn restore_state(&self, state: &VcpuState) -> Result<(), KvmVcpuError> {
         // Ordering requirements:
@@ -736,10 +773,7 @@ impl KvmVcpu {
             .set_lapic(&state.lapic)
             .map_err(KvmVcpuError::VcpuSetLapic)?;
         for msrs in &state.saved_msrs {
-            let nmsrs = self.fd.set_msrs(msrs).map_err(KvmVcpuError::VcpuSetMsrs)?;
-            if nmsrs < msrs.as_fam_struct_ref().nmsrs as usize {
-                return Err(KvmVcpuError::VcpuSetMsrsIncomplete);
-            }
+            self.restore_msr_chunk(msrs)?;
         }
         self.fd
             .set_vcpu_events(&state.vcpu_events)
@@ -1333,5 +1367,44 @@ mod tests {
                     .chain(DEFERRED_MSRS.iter()),
             )
             .for_each(|(left, &right)| assert_eq!(left.index, right));
+    }
+
+    #[test]
+    fn test_restore_msr_chunk_skips_unsupported_zero_msr() {
+        use crate::arch::x86_64::generated::msr_index::{MSR_FS_BASE, MSR_GS_BASE};
+
+        let vm = setup_vm();
+        let vcpu = KvmVcpu::new(0, &vm).unwrap();
+        let unsupported_msr = 0xdead_beef;
+        assert!(!vcpu.msrs_to_save.contains(&unsupported_msr));
+
+        let chunk = msrs_from_entries(&[
+            (MSR_FS_BASE, 0x1234_0000),
+            (unsupported_msr, 0),
+            (MSR_GS_BASE, 0x5678_0000),
+        ]);
+        vcpu.restore_msr_chunk(&chunk).unwrap();
+
+        let got = vcpu
+            .get_msrs([MSR_FS_BASE, MSR_GS_BASE].into_iter())
+            .unwrap();
+        assert_eq!(got.get(&MSR_FS_BASE), Some(&0x1234_0000));
+        assert_eq!(got.get(&MSR_GS_BASE), Some(&0x5678_0000));
+    }
+
+    #[test]
+    fn test_restore_msr_chunk_rejects_unsupported_nonzero_msr() {
+        use crate::arch::x86_64::generated::msr_index::MSR_FS_BASE;
+
+        let vm = setup_vm();
+        let vcpu = KvmVcpu::new(0, &vm).unwrap();
+        let unsupported_msr = 0xdead_beef;
+        assert!(!vcpu.msrs_to_save.contains(&unsupported_msr));
+
+        let chunk = msrs_from_entries(&[(MSR_FS_BASE, 0x1234_0000), (unsupported_msr, 1)]);
+        assert_eq!(
+            vcpu.restore_msr_chunk(&chunk),
+            Err(KvmVcpuError::VcpuSetMsrsIncomplete)
+        );
     }
 }
