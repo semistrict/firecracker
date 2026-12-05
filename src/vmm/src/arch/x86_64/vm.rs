@@ -3,6 +3,7 @@
 
 use std::fmt;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use kvm_bindings::{
     KVM_CLOCK_REALTIME, KVM_IRQCHIP_IOAPIC, KVM_IRQCHIP_PIC_MASTER, KVM_IRQCHIP_PIC_SLAVE,
@@ -12,6 +13,7 @@ use kvm_ioctls::Cap;
 use serde::{Deserialize, Serialize};
 
 use crate::arch::x86_64::msr::MsrError;
+use crate::logger::warn;
 use crate::snapshot::Persist;
 use crate::utils::u64_to_usize;
 use crate::vstate::bus::Bus;
@@ -31,8 +33,6 @@ pub enum KvmVmError {
     SetPit2(kvm_ioctls::Error),
     /// Set clock error: {0}
     SetClock(kvm_ioctls::Error),
-    /// clock_realtime requested but not present in the snapshot state
-    ClockRealtimeNotInState,
     /// Set IrqChipPicMaster error: {0}
     SetIrqChipPicMaster(kvm_ioctls::Error),
     /// Set IrqChipPicSlave error: {0}
@@ -65,6 +65,9 @@ pub struct KvmVm {
     ///
     /// `None` if `KVM_CAP_XSAVE2` not supported.
     xsave2_size: Option<usize>,
+    /// Whether host KVM advertises `KVM_CLOCK_REALTIME` in `KVM_CAP_ADJUST_CLOCK`, cached before
+    /// seccomp installation so `save_state()` does not invoke `KVM_CHECK_EXTENSION` post-boot.
+    clock_realtime_supported: bool,
     /// Port IO bus
     pub pio_bus: Arc<Bus>,
 }
@@ -98,6 +101,20 @@ impl KvmVm {
             ret => Some(usize::try_from(ret).unwrap()),
         };
 
+        // Cache `KVM_CAP_ADJUST_CLOCK` support before seccomp is installed so `save_state()` can
+        // populate `KVM_CLOCK_REALTIME` when `KVM_GET_CLOCK` omits it (for example when KVM
+        // disables `use_master_clock` or the host clocksource is not TSC) without issuing a
+        // post-boot `KVM_CHECK_EXTENSION` ioctl.
+        let clock_realtime_supported = match common.kvm.fd.check_extension_int(Cap::AdjustClock) {
+            ..=-1 => {
+                return Err(VmError::Arch(KvmVmError::CheckCapability(
+                    Cap::AdjustClock,
+                    vmm_sys_util::errno::Error::last(),
+                )));
+            }
+            ret => ret.cast_unsigned() & KVM_CLOCK_REALTIME != 0,
+        };
+
         common
             .fd
             .set_tss_address(u64_to_usize(crate::arch::x86_64::layout::KVM_TSS_ADDRESS))
@@ -109,6 +126,7 @@ impl KvmVm {
             common,
             msrs_to_save,
             xsave2_size,
+            clock_realtime_supported,
             pio_bus,
         })
     }
@@ -143,15 +161,7 @@ impl KvmVm {
             .set_pit2(&state.pitstate)
             .map_err(KvmVmError::SetPit2)?;
         let mut clock = state.clock;
-        clock.flags = if clock_realtime {
-            // clock_realtime needs to be present in the snapshot
-            if clock.flags & KVM_CLOCK_REALTIME == 0 {
-                return Err(KvmVmError::ClockRealtimeNotInState);
-            }
-            KVM_CLOCK_REALTIME
-        } else {
-            0
-        };
+        clock.flags = resolved_restore_clock_flags(&clock, clock_realtime);
         self.fd().set_clock(&clock).map_err(KvmVmError::SetClock)?;
         self.fd()
             .set_irqchip(&state.pic_master)
@@ -187,7 +197,12 @@ impl KvmVm {
     pub fn save_state(&self) -> Result<VmState, KvmVmError> {
         let pitstate = self.fd().get_pit2().map_err(KvmVmError::VmGetPit2)?;
 
-        let clock = self.fd().get_clock().map_err(KvmVmError::VmGetClock)?;
+        let clock = save_clock_with_realtime(
+            || self.fd().get_clock().map_err(KvmVmError::VmGetClock),
+            current_realtime_ns,
+            Instant::now,
+            self.clock_realtime_supported,
+        )?;
 
         let mut pic_master = kvm_irqchip {
             chip_id: KVM_IRQCHIP_PIC_MASTER,
@@ -233,6 +248,113 @@ impl KvmVm {
     pub fn xsave2_size(&self) -> Option<usize> {
         self.xsave2_size
     }
+}
+
+/// Resolves the `KVM_SET_CLOCK` flags for restoring `clock`.
+///
+/// When `clock_realtime` is requested and the snapshot carries `KVM_CLOCK_REALTIME` with a
+/// non-zero `realtime` timestamp, returns `KVM_CLOCK_REALTIME` so KVM advances kvmclock by the
+/// elapsed wall-clock time. If the snapshot lacks `KVM_CLOCK_REALTIME` (or has `realtime == 0`) —
+/// for instance a legacy snapshot taken on a host where Linux KVM's `KVM_GET_CLOCK` omitted
+/// `KVM_CLOCK_REALTIME` because `use_master_clock` was false — logs a warning and falls back to
+/// `0` instead of failing restore.
+fn resolved_restore_clock_flags(clock: &kvm_clock_data, clock_realtime: bool) -> u32 {
+    if !clock_realtime {
+        return 0;
+    }
+    if clock.flags & KVM_CLOCK_REALTIME == 0 || clock.realtime == 0 {
+        warn!(
+            "clock_realtime requested but not present in the snapshot state; \
+             restoring kvmclock without KVM_CLOCK_REALTIME"
+        );
+        0
+    } else {
+        KVM_CLOCK_REALTIME
+    }
+}
+
+/// Target monotonic window between `KVM_GET_CLOCK` and `CLOCK_REALTIME` when synthesizing
+/// `KVM_CLOCK_REALTIME` in userspace.
+const CLOCK_REALTIME_SAMPLE_TARGET_GAP: Duration = Duration::from_millis(1);
+/// Maximum acceptable monotonic window across retries; if every retry exceeds this, omit
+/// `KVM_CLOCK_REALTIME` rather than persisting a severely skewed `(clock, realtime)` pair.
+const CLOCK_REALTIME_SAMPLE_MAX_GAP: Duration = Duration::from_millis(100);
+/// Maximum attempts to obtain a tightly bracketed `(KVM_GET_CLOCK, CLOCK_REALTIME)` pair.
+const CLOCK_REALTIME_SAMPLE_ATTEMPTS: usize = 8;
+
+fn current_realtime_ns() -> Option<u64> {
+    let since_epoch = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .ok()?;
+    let realtime_ns = u64::try_from(since_epoch.as_nanos()).ok()?;
+    (realtime_ns > 0).then_some(realtime_ns)
+}
+
+/// Captures `KVM_GET_CLOCK` and ensures `KVM_CLOCK_REALTIME` + `clock.realtime` are populated
+/// when host KVM supports `KVM_CLOCK_REALTIME` (Linux >= 5.16), even if `KVM_GET_CLOCK` omitted
+/// them (which Linux `arch/x86/kvm/x86.c` does whenever `use_master_clock` is false or the host
+/// clocksource is not TSC).
+///
+/// Because KVM's host-derived kvmclock continues ticking while vCPUs are paused, the fallback
+/// brackets `get_clock()` and `CLOCK_REALTIME` with monotonic `Instant` reads and retries up to
+/// [`CLOCK_REALTIME_SAMPLE_ATTEMPTS`] times so a scheduling stall between the two reads cannot
+/// skew the saved `(clock, realtime)` pair.
+fn save_clock_with_realtime<G, S, T, E>(
+    mut get_clock: G,
+    mut sample_realtime: S,
+    mut monotonic_now: T,
+    clock_realtime_supported: bool,
+) -> Result<kvm_clock_data, E>
+where
+    G: FnMut() -> Result<kvm_clock_data, E>,
+    S: FnMut() -> Option<u64>,
+    T: FnMut() -> Instant,
+{
+    let mut best: Option<(kvm_clock_data, Duration)> = None;
+    let mut last_raw = None;
+
+    for _ in 0..CLOCK_REALTIME_SAMPLE_ATTEMPTS {
+        let start = monotonic_now();
+        let mut clock = get_clock()?;
+        if (clock.flags & KVM_CLOCK_REALTIME != 0 && clock.realtime != 0)
+            || !clock_realtime_supported
+        {
+            return Ok(clock);
+        }
+        let realtime = sample_realtime();
+        let end = monotonic_now();
+        let gap = end.saturating_duration_since(start);
+        last_raw = Some(clock);
+
+        if let Some(realtime_ns) = realtime.filter(|&ns| ns > 0) {
+            clock.realtime = realtime_ns;
+            clock.flags |= KVM_CLOCK_REALTIME;
+            if gap <= CLOCK_REALTIME_SAMPLE_TARGET_GAP {
+                return Ok(clock);
+            }
+            if best.is_none_or(|(_, best_gap)| gap < best_gap) {
+                best = Some((clock, gap));
+            }
+        }
+    }
+
+    if let Some((clock, gap)) = best {
+        if gap <= CLOCK_REALTIME_SAMPLE_MAX_GAP {
+            return Ok(clock);
+        }
+        warn!(
+            "skipping userspace KVM_CLOCK_REALTIME fallback after {} attempts: tightest sampling \
+             window {:?} exceeded {:?}",
+            CLOCK_REALTIME_SAMPLE_ATTEMPTS, gap, CLOCK_REALTIME_SAMPLE_MAX_GAP
+        );
+    }
+
+    let mut raw = last_raw.expect("CLOCK_REALTIME_SAMPLE_ATTEMPTS is non-zero");
+    // Ensure we never persist `KVM_CLOCK_REALTIME` with a zero timestamp if the raw `KVM_GET_CLOCK`
+    // read carried that invalid combination and userspace sampling could not replace it.
+    raw.flags &= !KVM_CLOCK_REALTIME;
+    raw.realtime = 0;
+    Ok(raw)
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -303,7 +425,156 @@ mod tests {
 
     #[cfg(target_arch = "x86_64")]
     #[test]
+    fn test_save_clock_with_realtime() {
+        use std::time::{Duration, Instant};
+
+        use kvm_bindings::{KVM_CLOCK_TSC_STABLE, kvm_clock_data};
+
+        let base = Instant::now();
+
+        // 1. KVM-provided KVM_CLOCK_REALTIME is preserved verbatim in a single read without
+        //    sampling userspace CLOCK_REALTIME.
+        let mut get_calls = 0usize;
+        let mut rt_calls = 0usize;
+        let already = super::save_clock_with_realtime(
+            || {
+                get_calls += 1;
+                Ok::<_, ()>(kvm_clock_data {
+                    clock: 1234,
+                    flags: KVM_CLOCK_TSC_STABLE | KVM_CLOCK_REALTIME,
+                    realtime: 9_876_543_210,
+                    ..Default::default()
+                })
+            },
+            || {
+                rt_calls += 1;
+                Some(111)
+            },
+            || base,
+            true,
+        )
+        .unwrap();
+        assert_eq!(get_calls, 1);
+        assert_eq!(rt_calls, 0);
+        assert_eq!(already.flags, KVM_CLOCK_TSC_STABLE | KVM_CLOCK_REALTIME);
+        assert_eq!(already.realtime, 9_876_543_210);
+
+        // 2. Missing KVM_CLOCK_REALTIME is left untouched when host KVM lacks support.
+        let unsupported = super::save_clock_with_realtime(
+            || {
+                Ok::<_, ()>(kvm_clock_data {
+                    clock: 1234,
+                    flags: 0,
+                    realtime: 0,
+                    ..Default::default()
+                })
+            },
+            || Some(9_876_543_210),
+            || base,
+            false,
+        )
+        .unwrap();
+        assert_eq!(unsupported.flags, 0);
+        assert_eq!(unsupported.realtime, 0);
+
+        // 3. A wide scheduling stall between KVM_GET_CLOCK and CLOCK_REALTIME triggers a retry
+        //    and selects the subsequent tightly bracketed sample.
+        let attempt = std::cell::Cell::new(0usize);
+        let mut ticks = [
+            base,
+            base + Duration::from_secs(3), // attempt 1 stalled 3s -> retry
+            base + Duration::from_secs(3),
+            base + Duration::from_secs(3) + Duration::from_micros(20), // attempt 2 tight -> win
+        ]
+        .into_iter();
+        let retried = super::save_clock_with_realtime(
+            || {
+                let n = attempt.get() + 1;
+                attempt.set(n);
+                Ok::<_, ()>(kvm_clock_data {
+                    clock: 1000 * n as u64,
+                    flags: 0,
+                    realtime: 0,
+                    ..Default::default()
+                })
+            },
+            || Some(5_000_000_000 + attempt.get() as u64),
+            || ticks.next().unwrap(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(attempt.get(), 2);
+        assert_eq!(retried.clock, 2000);
+        assert_eq!(retried.flags, KVM_CLOCK_REALTIME);
+        assert_eq!(retried.realtime, 5_000_000_002);
+
+        // 4. If every retry exceeds CLOCK_REALTIME_SAMPLE_MAX_GAP, omit KVM_CLOCK_REALTIME rather
+        //    than persisting a severely skewed pair (and clear any invalid KVM_CLOCK_REALTIME with
+        //    realtime == 0 from the raw read).
+        let mut step = 0u64;
+        let stalled = super::save_clock_with_realtime(
+            || {
+                Ok::<_, ()>(kvm_clock_data {
+                    clock: 4242,
+                    flags: KVM_CLOCK_REALTIME,
+                    realtime: 0,
+                    ..Default::default()
+                })
+            },
+            || Some(8_000_000_000),
+            || {
+                let t = base + Duration::from_secs(step);
+                step += 1;
+                t
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(stalled.clock, 4242);
+        assert_eq!(stalled.flags, 0);
+        assert_eq!(stalled.realtime, 0);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_resolved_restore_clock_flags() {
+        use kvm_bindings::{KVM_CLOCK_TSC_STABLE, kvm_clock_data};
+
+        let with_rt = kvm_clock_data {
+            clock: 1234,
+            flags: KVM_CLOCK_TSC_STABLE | KVM_CLOCK_REALTIME,
+            realtime: 9_876_543_210,
+            ..Default::default()
+        };
+        assert_eq!(
+            super::resolved_restore_clock_flags(&with_rt, true),
+            KVM_CLOCK_REALTIME
+        );
+        assert_eq!(super::resolved_restore_clock_flags(&with_rt, false), 0);
+
+        let without_rt = kvm_clock_data {
+            clock: 1234,
+            flags: 0,
+            realtime: 0,
+            ..Default::default()
+        };
+        assert_eq!(super::resolved_restore_clock_flags(&without_rt, true), 0);
+        assert_eq!(super::resolved_restore_clock_flags(&without_rt, false), 0);
+
+        let zero_rt = kvm_clock_data {
+            clock: 1234,
+            flags: KVM_CLOCK_REALTIME,
+            realtime: 0,
+            ..Default::default()
+        };
+        assert_eq!(super::resolved_restore_clock_flags(&zero_rt, true), 0);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
     fn test_vm_save_restore_state_kvm_clock_realtime() {
+        use std::time::Instant;
+
         let vm = setup_vm_with_memory(0x1000);
         vm.setup_irqchip().unwrap();
 
@@ -314,35 +585,133 @@ mod tests {
             .cast_unsigned()
             & KVM_CLOCK_REALTIME
             != 0;
+        let tolerance_ns: u64 = 500_000_000;
 
-        // mock a state without realtime information
         let mut vm_state = vm.save_state().unwrap();
+        if vm_state.clock.flags & KVM_CLOCK_REALTIME != 0 {
+            assert!(
+                vm_state.clock.realtime > 0,
+                "KVM_CLOCK_REALTIME must always be paired with a non-zero realtime timestamp"
+            );
+        } else {
+            assert_eq!(
+                vm_state.clock.realtime, 0,
+                "omitted KVM_CLOCK_REALTIME should leave realtime == 0"
+            );
+        }
+
+        // Snapshot without KVM_CLOCK_REALTIME restores cleanly with clock_realtime=true by
+        // falling back to flags=0 (resuming kvmclock from snapshot time without jumping).
         vm_state.clock.flags &= !KVM_CLOCK_REALTIME;
+        vm_state.clock.realtime = 0;
 
         let mut vm = setup_vm_with_memory(0x1000);
         vm.setup_irqchip().unwrap();
 
-        let res = vm.restore_state(&vm_state, true);
-        assert!(res == Err(KvmVmError::ClockRealtimeNotInState));
+        let started = Instant::now();
+        vm.restore_state(&vm_state, true).unwrap();
+        let after_fallback = vm.fd().get_clock().unwrap();
+        let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap();
+        assert!(
+            after_fallback.clock >= vm_state.clock.clock,
+            "restored kvmclock moved backwards: saved={}, after={}",
+            vm_state.clock.clock,
+            after_fallback.clock
+        );
+        assert!(
+            after_fallback.clock.saturating_sub(vm_state.clock.clock)
+                <= elapsed_ns.saturating_add(tolerance_ns),
+            "fallback restore without KVM_CLOCK_REALTIME jumped kvmclock: saved={}, after={}, elapsed_ns={elapsed_ns}",
+            vm_state.clock.clock,
+            after_fallback.clock
+        );
 
-        // mock a state with realtime information
+        // Snapshot with KVM_CLOCK_REALTIME set but realtime=0 also falls back cleanly instead of
+        // jumping kvmclock by ~50+ years.
         vm_state.clock.flags |= KVM_CLOCK_REALTIME;
-        vm_state.clock.realtime = SystemTime::now()
+        vm_state.clock.realtime = 0;
+        let mut vm = setup_vm_with_memory(0x1000);
+        vm.setup_irqchip().unwrap();
+        let started = Instant::now();
+        vm.restore_state(&vm_state, true).unwrap();
+        let after_zero_rt = vm.fd().get_clock().unwrap();
+        let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap();
+        assert!(
+            after_zero_rt.clock >= vm_state.clock.clock,
+            "restored kvmclock moved backwards on zero realtime: saved={}, after={}",
+            vm_state.clock.clock,
+            after_zero_rt.clock
+        );
+        assert!(
+            after_zero_rt.clock.saturating_sub(vm_state.clock.clock)
+                <= elapsed_ns.saturating_add(tolerance_ns),
+            "zero realtime should fall back instead of jumping kvmclock: saved={}, after={}, elapsed_ns={elapsed_ns}",
+            vm_state.clock.clock,
+            after_zero_rt.clock
+        );
+
+        // Snapshot with valid realtime 5 seconds in the past still restores with
+        // KVM_CLOCK_REALTIME and advances kvmclock by the elapsed wall-clock delta.
+        let offset_ns: u64 = 5_000_000_000;
+        let mut vm = setup_vm_with_memory(0x1000);
+        vm.setup_irqchip().unwrap();
+
+        let started = Instant::now();
+        let now_ns: u64 = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap()
             .as_nanos()
             .try_into()
             .unwrap();
-
-        let mut vm = setup_vm_with_memory(0x1000);
-        vm.setup_irqchip().unwrap();
+        vm_state.clock.flags |= KVM_CLOCK_REALTIME;
+        vm_state.clock.realtime = now_ns.saturating_sub(offset_ns);
 
         let res = vm.restore_state(&vm_state, true);
         if clock_realtime_supported {
-            res.unwrap()
+            res.unwrap();
+            let after_rt = vm.fd().get_clock().unwrap();
+            let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap();
+            let min_expected = vm_state
+                .clock
+                .clock
+                .saturating_add(offset_ns)
+                .saturating_sub(tolerance_ns);
+            let max_expected = vm_state
+                .clock
+                .clock
+                .saturating_add(offset_ns)
+                .saturating_add(elapsed_ns)
+                .saturating_add(tolerance_ns);
+            assert!(
+                after_rt.clock >= min_expected && after_rt.clock <= max_expected,
+                "expected KVM_CLOCK_REALTIME to advance kvmclock by ~5s (bounds {min_expected}..={max_expected}): saved={}, after={}, elapsed_ns={elapsed_ns}",
+                vm_state.clock.clock,
+                after_rt.clock
+            );
         } else {
-            assert!(matches!(res, Err(KvmVmError::SetClock(err)) if err.errno() == libc::EINVAL))
+            assert!(matches!(res, Err(KvmVmError::SetClock(err)) if err.errno() == libc::EINVAL));
         }
+
+        // Restoring the same realtime snapshot with clock_realtime=false does not advance kvmclock.
+        let mut vm = setup_vm_with_memory(0x1000);
+        vm.setup_irqchip().unwrap();
+        let started = Instant::now();
+        vm.restore_state(&vm_state, false).unwrap();
+        let after_no_rt = vm.fd().get_clock().unwrap();
+        let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap();
+        assert!(
+            after_no_rt.clock >= vm_state.clock.clock,
+            "restored kvmclock moved backwards with clock_realtime=false: saved={}, after={}",
+            vm_state.clock.clock,
+            after_no_rt.clock
+        );
+        assert!(
+            after_no_rt.clock.saturating_sub(vm_state.clock.clock)
+                <= elapsed_ns.saturating_add(tolerance_ns),
+            "clock_realtime=false should not advance kvmclock by elapsed wall time: saved={}, after={}, elapsed_ns={elapsed_ns}",
+            vm_state.clock.clock,
+            after_no_rt.clock
+        );
     }
 
     #[cfg(target_arch = "x86_64")]

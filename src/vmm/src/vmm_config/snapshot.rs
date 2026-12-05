@@ -156,8 +156,9 @@ pub struct LoadSnapshotParams {
     /// cladefs: the extent-store devices whose stores to override on load.
     #[cfg(feature = "cladefs")]
     pub cladefs_overrides: Vec<CladefsOverride>,
-    /// [x86_64 only] When set to true, passes `KVM_CLOCK_REALTIME` to `KVM_SET_CLOCK` on restore,
-    /// advancing kvmclock by the wall-clock time elapsed since the snapshot was taken. When false
+    /// [x86_64 only] When set to true, passes `KVM_CLOCK_REALTIME` to `KVM_SET_CLOCK` on restore
+    /// if present in the snapshot state, advancing kvmclock by the wall-clock time elapsed since
+    /// the snapshot was taken (falling back to restoring from snapshot time if absent). When false
     /// (default), kvmclock resumes from where it was at snapshot time.
     pub clock_realtime: bool,
     /// Selects the huge-page configuration to use for the restored microVM.
@@ -198,7 +199,8 @@ pub struct LoadSnapshotConfig {
     #[cfg(feature = "cladefs")]
     #[serde(default)]
     pub cladefs_overrides: Vec<CladefsOverride>,
-    /// [x86_64 only] When set to true, passes `KVM_CLOCK_REALTIME` to `KVM_SET_CLOCK` on restore.
+    /// [x86_64 only] When set to true, passes `KVM_CLOCK_REALTIME` to `KVM_SET_CLOCK` on restore
+    /// if present in the snapshot state (falling back to snapshot time if absent).
     #[serde(default)]
     pub clock_realtime: bool,
     /// Selects the huge-page configuration to use for the restored microVM.
