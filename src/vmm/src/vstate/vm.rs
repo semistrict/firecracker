@@ -48,12 +48,11 @@ use crate::{DirtyBitmap, Vcpu, mem_size_mib};
 
 /// Maximum number of vCPUs supported by a KVM microVM.
 ///
-/// The value is arbitrary, and far below what KVM allows (1024 on x86_64, 512 on aarch64).
-/// Raising it hits, on x86_64: Intel's CPUID leaf 0x4 EAX[31:26] encodes the core ID in 6 bits, so
-/// 64 cores; CPUID leaf 0x1 EBX[23:16] rejects counts above 128; and the MP table and ACPI MADT
-/// both identify a CPU by an 8-bit APIC ID. On aarch64 none of these exist, and the bound is the
-/// kernel VGIC, at 512 vCPUs.
-pub const MAX_SUPPORTED_KVM_VCPUS: u16 = 32;
+/// Matches the x86_64 Intel CPUID leaf 0x4 EAX[31:26] 6-bit core ID limit (64 cores per package)
+/// and our guest Linux kernel `CONFIG_NR_CPUS=64`. Above 64, x86_64 hits Intel leaf 0x4 (64),
+/// leaf 0x1 EBX[23:16] (128), and 8-bit APIC IDs in the MP table / ACPI MADT (254). On aarch64
+/// none of these exist, and the bound is the kernel VGIC, at 512 vCPUs.
+pub const MAX_SUPPORTED_KVM_VCPUS: u16 = 64;
 
 /// The KVM vCPU plumbing narrows the count to a `u8`, so the limit must fit in
 /// one for that narrowing to be infallible.

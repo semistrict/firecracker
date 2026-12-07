@@ -1510,7 +1510,7 @@ mod tests {
     fn test_update_machine_config() {
         let mut vm_resources = default_vm_resources();
         let mut aux_vm_config = MachineConfigUpdate {
-            vcpu_count: Some(32),
+            vcpu_count: Some(64),
             mem_size_mib: Some(512),
             smt: Some(false),
             #[cfg(target_arch = "x86_64")]
@@ -1540,9 +1540,9 @@ mod tests {
             Err(MachineConfigError::InvalidVcpuCount)
         );
 
-        // Counts above the KVM limit (32) are accepted by the machine-config API;
+        // Counts above the KVM limit (64) are accepted by the machine-config API;
         // the per-path limit is enforced when the VM is started.
-        aux_vm_config.vcpu_count = Some(33);
+        aux_vm_config.vcpu_count = Some(65);
         vm_resources.update_machine_config(&aux_vm_config).unwrap();
 
         // Check that SMT is not supported on aarch64, and that on x86_64 enabling it requires vcpu
@@ -1559,7 +1559,7 @@ mod tests {
             vm_resources.update_machine_config(&aux_vm_config),
             Err(MachineConfigError::InvalidVcpuCount)
         );
-        aux_vm_config.vcpu_count = Some(32);
+        aux_vm_config.vcpu_count = Some(64);
         #[cfg(target_arch = "x86_64")]
         vm_resources.update_machine_config(&aux_vm_config).unwrap();
         aux_vm_config.smt = Some(false);
