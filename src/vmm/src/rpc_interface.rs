@@ -1502,6 +1502,7 @@ mod tests {
                 resume_vm: false,
                 network_overrides: vec![],
                 vsock_override: None,
+                fs_overrides: vec![],
                 #[cfg(feature = "cladefs")]
                 cladefs_overrides: vec![],
                 clock_realtime: false,

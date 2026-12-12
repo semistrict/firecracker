@@ -23,9 +23,9 @@ use crate::arch::aarch64::vcpu::get_manufacturer_id_from_host;
 use crate::builder::{self, BuildMicrovmFromSnapshotError};
 use crate::cpu_config::templates::StaticCpuTemplate;
 #[cfg(target_arch = "x86_64")]
-use crate::cpu_config::x86_64::cpuid::common::get_vendor_id_from_host;
-#[cfg(target_arch = "x86_64")]
 use crate::cpu_config::x86_64::cpuid::CpuidTrait;
+#[cfg(target_arch = "x86_64")]
+use crate::cpu_config::x86_64::cpuid::common::get_vendor_id_from_host;
 use crate::device_manager::{DevicePersistError, DevicesState};
 use crate::devices::virtio::pmem::device::{BackendPmem, PmemError};
 // Re-exported so external crates inspecting a `MicrovmState` snapshot can match on the
@@ -41,7 +41,9 @@ use crate::utils::u64_to_usize;
 use crate::vmm_config::boot_source::BootSourceConfig;
 use crate::vmm_config::instance_info::InstanceInfo;
 use crate::vmm_config::machine_config::{HugePageConfig, MachineConfigError, MachineConfigUpdate};
-use crate::vmm_config::snapshot::{CreateSnapshotParams, LoadSnapshotParams, MemBackendType};
+use crate::vmm_config::snapshot::{
+    CreateSnapshotParams, FsOverride, LoadSnapshotParams, MemBackendType,
+};
 use crate::vstate::kvm::KvmState;
 use crate::vstate::memory::GuestMemoryExtension;
 use crate::vstate::memory::{
@@ -49,9 +51,9 @@ use crate::vstate::memory::{
 };
 use crate::vstate::vcpu::{VcpuSendEventError, VcpuState};
 use crate::vstate::vm::{VmError, VmState};
-use crate::{vstate, EventManager, Vmm};
+use crate::{EventManager, Vmm, vstate};
 pub(crate) use legacy_v12::get_microvm_state_format_version;
-pub use legacy_v12::{load_microvm_state, needs_v13, save_microvm_state, SNAPSHOT_VERSION_V12};
+pub use legacy_v12::{SNAPSHOT_VERSION_V12, load_microvm_state, needs_v13, save_microvm_state};
 
 /// Holds information related to the VM that is not part of VmState.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
@@ -527,6 +529,8 @@ pub fn restore_from_snapshot(
             .clone_from(&vsock_override.uds_path);
     }
 
+    apply_fs_overrides(&mut microvm_state, &params.fs_overrides)?;
+
     // cladefs: the stores the extent-store devices open, each forked from the snapshot's version of
     // its cell if it doesn't exist.
     #[cfg(feature = "cladefs")]
@@ -680,6 +684,61 @@ fn backend_pmem(devices: &DevicesState) -> Result<Vec<(String, BackendPmem)>, Pm
         .collect()
 }
 
+/// Applies `fs_overrides` to the virtio-fs devices in `microvm_state`, validating each override
+/// path and rejecting unknown device IDs or colliding socket paths.
+fn apply_fs_overrides(
+    microvm_state: &mut MicrovmState,
+    fs_overrides: &[FsOverride],
+) -> Result<(), SnapshotStateFromFileError> {
+    if fs_overrides.is_empty() {
+        return Ok(());
+    }
+    for entry in fs_overrides {
+        if entry.socket_path.is_empty() || entry.socket_path.bytes().any(|b| b == 0) {
+            return Err(SnapshotStateFromFileError::InvalidFsOverride(
+                entry.socket_path.clone(),
+            ));
+        }
+        let device_state = match &mut microvm_state.device_states.virtio_state {
+            VirtioDevicesState::Mmio(mmio_state) => mmio_state
+                .fs_devices
+                .iter_mut()
+                .map(|device| &mut device.device_state)
+                .find(|state| state.config.fs_id == entry.fs_id),
+            VirtioDevicesState::Pci(pci_state) => pci_state
+                .fs_devices
+                .iter_mut()
+                .map(|device| &mut device.device_state)
+                .find(|state| state.config.fs_id == entry.fs_id),
+        };
+        device_state
+            .map(|state| state.config.socket_path.clone_from(&entry.socket_path))
+            .ok_or_else(|| SnapshotStateFromFileError::UnknownFsDevice(entry.fs_id.clone()))?;
+    }
+    let mut seen_paths = std::collections::BTreeSet::new();
+    let mut check_unique = |path: &str| {
+        if !seen_paths.insert(path.to_string()) {
+            return Err(SnapshotStateFromFileError::DuplicateFsSocketPath(
+                path.to_string(),
+            ));
+        }
+        Ok(())
+    };
+    match &microvm_state.device_states.virtio_state {
+        VirtioDevicesState::Mmio(mmio_state) => {
+            for device in &mmio_state.fs_devices {
+                check_unique(&device.device_state.config.socket_path)?;
+            }
+        }
+        VirtioDevicesState::Pci(pci_state) => {
+            for device in &pci_state.fs_devices {
+                check_unique(&device.device_state.config.socket_path)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Error type for [`snapshot_state_from_file`]
 #[derive(Debug, thiserror::Error, displaydoc::Display)]
 pub enum SnapshotStateFromFileError {
@@ -691,6 +750,12 @@ pub enum SnapshotStateFromFileError {
     UnknownNetworkDevice,
     /// Unknown Vsock Device.
     UnknownVsockDevice,
+    /// Unknown virtio-fs device {0}.
+    UnknownFsDevice(String),
+    /// Invalid virtio-fs socket path override {0:?}.
+    InvalidFsOverride(String),
+    /// Duplicate virtio-fs socket path {0:?} after applying overrides.
+    DuplicateFsSocketPath(String),
     /// cladefs: unknown extent-store device {0}.
     #[cfg(feature = "cladefs")]
     UnknownCladefsDevice(String),
@@ -957,13 +1022,14 @@ mod tests {
     use vmm_sys_util::tempfile::TempFile;
 
     use super::*;
+    use crate::Vmm;
     #[cfg(target_arch = "x86_64")]
     use crate::builder::tests::insert_vmclock_device;
     #[cfg(target_arch = "x86_64")]
     use crate::builder::tests::insert_vmgenid_device;
     use crate::builder::tests::{
-        default_kernel_cmdline, default_vmm, insert_balloon_device, insert_block_devices,
-        insert_net_device, insert_vsock_device, CustomBlockConfig,
+        CustomBlockConfig, default_kernel_cmdline, default_vmm, insert_balloon_device,
+        insert_block_devices, insert_net_device, insert_vsock_device,
     };
     #[cfg(target_arch = "aarch64")]
     use crate::construct_kvm_mpidrs;
@@ -973,7 +1039,6 @@ mod tests {
     use crate::vmm_config::net::NetworkInterfaceConfig;
     use crate::vmm_config::vsock::tests::default_config;
     use crate::vstate::memory::{GuestMemoryRegionState, GuestRegionType};
-    use crate::Vmm;
 
     fn default_vmm_with_devices() -> Vmm {
         let mut event_manager = EventManager::new().expect("Cannot create EventManager");
@@ -1143,5 +1208,112 @@ mod tests {
             serde_json::from_slice(&message_buf).unwrap();
 
         assert_eq!(uffd_regions, deserialized);
+    }
+
+    #[test]
+    fn test_apply_fs_overrides() {
+        use crate::device_manager::mmio::MMIODeviceInfo;
+        use crate::device_manager::persist::{
+            DeviceStates, VirtioDeviceState as MmioVirtioDeviceState,
+        };
+        use crate::devices::virtio::device::VirtioDeviceType;
+        use crate::devices::virtio::fs::persist::FsState;
+        use crate::devices::virtio::persist::{MmioTransportState, VirtioDeviceState};
+        use crate::vmm_config::fs::FsConfig;
+
+        let make_fs = |id: &str, sock: &str| MmioVirtioDeviceState {
+            device_id: id.into(),
+            device_state: FsState {
+                virtio_state: VirtioDeviceState {
+                    device_type: VirtioDeviceType::Fs,
+                    avail_features: 1,
+                    acked_features: 1,
+                    queues: Vec::new(),
+                    activated: true,
+                },
+                config: FsConfig {
+                    fs_id: id.into(),
+                    tag: id.into(),
+                    socket_path: sock.into(),
+                },
+                pending: Vec::new(),
+            },
+            transport_state: serde_json::from_value::<MmioTransportState>(serde_json::json!({
+                "features_select": 0,
+                "acked_features_select": 0,
+                "queue_select": 0,
+                "device_status": 0,
+                "config_generation": 0,
+                "interrupt_status": 0,
+            }))
+            .unwrap(),
+            device_info: MMIODeviceInfo {
+                addr: 0xd000_0000,
+                len: 0x1000,
+                gsi: Some(5),
+            },
+        };
+
+        let mut state = MicrovmState::default();
+        state.device_states.virtio_state = VirtioDevicesState::Mmio(DeviceStates {
+            fs_devices: vec![make_fs("a", "/tmp/a.sock"), make_fs("b", "/tmp/b.sock")],
+            ..Default::default()
+        });
+
+        apply_fs_overrides(
+            &mut state,
+            &[FsOverride {
+                fs_id: "a".into(),
+                socket_path: "/tmp/a-fork.sock".into(),
+            }],
+        )
+        .unwrap();
+        let VirtioDevicesState::Mmio(ref mmio) = state.device_states.virtio_state else {
+            panic!("expected MMIO");
+        };
+        assert_eq!(
+            mmio.fs_devices[0].device_state.config.socket_path,
+            "/tmp/a-fork.sock"
+        );
+        assert_eq!(
+            mmio.fs_devices[1].device_state.config.socket_path,
+            "/tmp/b.sock"
+        );
+
+        // Unknown device rejected.
+        assert!(matches!(
+            apply_fs_overrides(
+                &mut state,
+                &[FsOverride {
+                    fs_id: "missing".into(),
+                    socket_path: "/tmp/x.sock".into(),
+                }],
+            ),
+            Err(SnapshotStateFromFileError::UnknownFsDevice(ref id)) if id == "missing"
+        ));
+
+        // Empty socket path rejected.
+        assert!(matches!(
+            apply_fs_overrides(
+                &mut state,
+                &[FsOverride {
+                    fs_id: "a".into(),
+                    socket_path: String::new(),
+                }],
+            ),
+            Err(SnapshotStateFromFileError::InvalidFsOverride(_))
+        ));
+
+        // Colliding socket path across two devices rejected.
+        assert!(matches!(
+            apply_fs_overrides(
+                &mut state,
+                &[FsOverride {
+                    fs_id: "a".into(),
+                    socket_path: "/tmp/b.sock".into(),
+                }],
+            ),
+            Err(SnapshotStateFromFileError::DuplicateFsSocketPath(ref p)) if p == "/tmp/b.sock"
+        ));
     }
 }

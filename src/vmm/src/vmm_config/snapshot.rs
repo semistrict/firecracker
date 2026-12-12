@@ -109,6 +109,16 @@ pub struct VsockOverride {
     pub uds_path: String,
 }
 
+/// Allows for changing the host Unix socket path of a virtio-fs device during snapshot restore.
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FsOverride {
+    /// The ID of the virtio-fs device to modify.
+    pub fs_id: String,
+    /// The new Unix socket path the device listens on for its backend.
+    pub socket_path: String,
+}
+
 /// Selects the huge-page configuration to use when loading a snapshot.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 pub enum SnapshotLoadHugePageConfig {
@@ -153,6 +163,8 @@ pub struct LoadSnapshotParams {
     pub network_overrides: Vec<NetworkOverride>,
     /// When set, the vsock backend UDS path will be overridden
     pub vsock_override: Option<VsockOverride>,
+    /// The virtio-fs devices whose Unix socket paths to override on load.
+    pub fs_overrides: Vec<FsOverride>,
     /// cladefs: the extent-store devices whose stores to override on load.
     #[cfg(feature = "cladefs")]
     pub cladefs_overrides: Vec<CladefsOverride>,
@@ -195,6 +207,9 @@ pub struct LoadSnapshotConfig {
     /// Whether or not to override the vsock backend UDS path.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vsock_override: Option<VsockOverride>,
+    /// The virtio-fs devices whose Unix socket paths to override on load.
+    #[serde(default)]
+    pub fs_overrides: Vec<FsOverride>,
     /// cladefs: the extent-store devices whose stores to override on load.
     #[cfg(feature = "cladefs")]
     #[serde(default)]

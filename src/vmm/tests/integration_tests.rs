@@ -16,11 +16,11 @@ use std::time::Duration;
 
 use vmm::builder::build_and_boot_microvm;
 use vmm::devices::virtio::block::CacheType;
-use vmm::memory_backend::{recv_frame, send_frame, Entry, FromHandler, ToHandler};
+use vmm::memory_backend::{Entry, FromHandler, ToHandler, recv_frame, send_frame};
 use vmm::persist::{
-    load_microvm_state, snapshot_state_sanity_check, GuestMemoryFromFileError,
-    GuestRegionUffdMapping, MicrovmState, MicrovmStateError, RestoreFromSnapshotError,
-    RestoreFromSnapshotGuestMemoryError, VirtioDevicesState, VmInfo,
+    GuestMemoryFromFileError, GuestRegionUffdMapping, MicrovmState, MicrovmStateError,
+    RestoreFromSnapshotError, RestoreFromSnapshotGuestMemoryError, VirtioDevicesState, VmInfo,
+    load_microvm_state, snapshot_state_sanity_check,
 };
 use vmm::resources::VmResources;
 use vmm::rpc_interface::{
@@ -330,6 +330,7 @@ fn verify_load_snapshot(
             resume_vm: true,
             network_overrides: vec![],
             vsock_override: None,
+            fs_overrides: vec![],
             #[cfg(feature = "cladefs")]
             cladefs_overrides: vec![],
             clock_realtime: false,
@@ -404,6 +405,7 @@ fn test_load_snapshot_rejects_hugetlbfs_with_file_backend() {
             resume_vm: false,
             network_overrides: vec![],
             vsock_override: None,
+            fs_overrides: vec![],
             #[cfg(feature = "cladefs")]
             cladefs_overrides: vec![],
             clock_realtime: false,
@@ -481,6 +483,7 @@ fn verify_load_snap_disallowed_after_boot_resources(res: VmmAction, res_name: &s
         resume_vm: false,
         network_overrides: vec![],
         vsock_override: None,
+        fs_overrides: vec![],
         #[cfg(feature = "cladefs")]
         cladefs_overrides: vec![],
         clock_realtime: false,
@@ -704,6 +707,7 @@ fn restore_with_uffd(snapshot_file: &TempFile, socket: &Path) -> Arc<Mutex<Vmm>>
             resume_vm: true,
             network_overrides: vec![],
             vsock_override: None,
+            fs_overrides: vec![],
             #[cfg(feature = "cladefs")]
             cladefs_overrides: vec![],
             clock_realtime: false,
@@ -1179,6 +1183,7 @@ fn test_boot_snapshot_and_restore_with_mappings_memory_backend() {
             resume_vm: false,
             network_overrides: vec![],
             vsock_override: None,
+            fs_overrides: vec![],
             #[cfg(feature = "cladefs")]
             cladefs_overrides: vec![],
             clock_realtime: false,

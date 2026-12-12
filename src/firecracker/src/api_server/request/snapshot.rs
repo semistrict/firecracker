@@ -113,6 +113,7 @@ fn parse_put_snapshot_load(body: &Body) -> Result<ParsedRequest, RequestError> {
         resume_vm: snapshot_config.resume_vm,
         network_overrides: snapshot_config.network_overrides,
         vsock_override: snapshot_config.vsock_override,
+        fs_overrides: snapshot_config.fs_overrides,
         #[cfg(feature = "cladefs")]
         cladefs_overrides: snapshot_config.cladefs_overrides,
         clock_realtime: snapshot_config.clock_realtime,
@@ -269,6 +270,7 @@ mod tests {
             resume_vm: false,
             network_overrides: vec![],
             vsock_override: None,
+            fs_overrides: vec![],
             #[cfg(feature = "cladefs")]
             cladefs_overrides: vec![],
             clock_realtime: false,
@@ -304,6 +306,7 @@ mod tests {
             resume_vm: false,
             network_overrides: vec![],
             vsock_override: None,
+            fs_overrides: vec![],
             #[cfg(feature = "cladefs")]
             cladefs_overrides: vec![],
             clock_realtime: false,
@@ -340,6 +343,7 @@ mod tests {
             resume_vm: true,
             network_overrides: vec![],
             vsock_override: None,
+            fs_overrides: vec![],
             #[cfg(feature = "cladefs")]
             cladefs_overrides: vec![],
             clock_realtime: false,
@@ -369,6 +373,12 @@ mod tests {
                     "iface_id": "eth0",
                     "host_dev_name": "vmtap2"
                 }
+            ],
+            "fs_overrides": [
+                {
+                    "fs_id": "data",
+                    "socket_path": "/run/fork-data.fs.sock"
+                }
             ]
         }"#;
         let expected_config = LoadSnapshotParams {
@@ -384,6 +394,10 @@ mod tests {
                 host_dev_name: String::from("vmtap2"),
             }],
             vsock_override: None,
+            fs_overrides: vec![vmm::vmm_config::snapshot::FsOverride {
+                fs_id: String::from("data"),
+                socket_path: String::from("/run/fork-data.fs.sock"),
+            }],
             #[cfg(feature = "cladefs")]
             cladefs_overrides: vec![],
             clock_realtime: false,
@@ -416,6 +430,7 @@ mod tests {
             resume_vm: true,
             network_overrides: vec![],
             vsock_override: None,
+            fs_overrides: vec![],
             #[cfg(feature = "cladefs")]
             cladefs_overrides: vec![],
             clock_realtime: false,

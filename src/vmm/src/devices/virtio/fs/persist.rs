@@ -1,7 +1,7 @@
 // Copyright 2026 LangChain, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -36,6 +36,8 @@ pub enum FsPersistError {
     Fs(#[from] FsError),
     /// A pending request names queue {0}, which the device does not have
     InvalidPendingQueue(u16),
+    /// A pending request has descriptor head {0} out of range or duplicated on queue {1}
+    InvalidPendingHead(u16, u16),
     /// A pending request id {0} is invalid or duplicated
     InvalidPendingId(u64),
     /// A pending request has an invalid readable length
@@ -71,9 +73,16 @@ impl<'a> Persist<'a> for Fs {
             FS_QUEUE_SIZE,
         )?;
         let mut pending = BTreeMap::new();
+        let mut seen_heads = BTreeSet::new();
         for (id, request) in &state.pending {
             if usize::from(request.queue) >= FS_NUM_QUEUES {
                 return Err(FsPersistError::InvalidPendingQueue(request.queue));
+            }
+            if request.head >= FS_QUEUE_SIZE || !seen_heads.insert((request.queue, request.head)) {
+                return Err(FsPersistError::InvalidPendingHead(
+                    request.head,
+                    request.queue,
+                ));
             }
             if *id == u64::MAX {
                 return Err(FsPersistError::InvalidPendingId(*id));
@@ -172,13 +181,42 @@ mod tests {
             Err(FsPersistError::InvalidPendingId(u64::MAX))
         ));
 
-        // Duplicate id.
+        // Duplicate id (different heads so the id check triggers).
         let mut dup_id = base_state.clone();
         dup_id.pending.push((7, valid_req.clone()));
-        dup_id.pending.push((7, valid_req.clone()));
+        dup_id.pending.push((
+            7,
+            PendingRequest {
+                head: 1,
+                ..valid_req.clone()
+            },
+        ));
         assert!(matches!(
             Fs::restore(FsConstructorArgs { mem: &mem }, &dup_id),
             Err(FsPersistError::InvalidPendingId(7))
+        ));
+
+        // Descriptor head out of range (>= FS_QUEUE_SIZE).
+        let mut bad_head = base_state.clone();
+        bad_head.pending.push((
+            1,
+            PendingRequest {
+                head: FS_QUEUE_SIZE,
+                ..valid_req.clone()
+            },
+        ));
+        assert!(matches!(
+            Fs::restore(FsConstructorArgs { mem: &mem }, &bad_head),
+            Err(FsPersistError::InvalidPendingHead(FS_QUEUE_SIZE, 1))
+        ));
+
+        // Duplicate (queue, head) across distinct request ids.
+        let mut dup_head = base_state.clone();
+        dup_head.pending.push((1, valid_req.clone()));
+        dup_head.pending.push((2, valid_req.clone()));
+        assert!(matches!(
+            Fs::restore(FsConstructorArgs { mem: &mem }, &dup_head),
+            Err(FsPersistError::InvalidPendingHead(0, 1))
         ));
 
         // Undersized readable length (< FUSE_IN_HEADER_LEN).
