@@ -11,6 +11,8 @@ use crate::devices::virtio::fs::device::FsError;
 pub enum FsConfigError {
     /// Tag must be 1 to 36 bytes with no NUL: {0:?}
     InvalidTag(String),
+    /// Socket path must be non-empty with no NUL: {0:?}
+    InvalidSocketPath(String),
     /// Tag {0:?} is already used by device {1:?}
     DuplicateTag(String, String),
     /// Socket path {0:?} is already used by device {1:?}
@@ -47,6 +49,9 @@ impl FsBuilder {
             || config.tag.bytes().any(|b| b == 0)
         {
             return Err(FsConfigError::InvalidTag(config.tag));
+        }
+        if config.socket_path.is_empty() || config.socket_path.bytes().any(|b| b == 0) {
+            return Err(FsConfigError::InvalidSocketPath(config.socket_path));
         }
         for other in self.configs.iter().filter(|c| c.fs_id != config.fs_id) {
             if other.tag == config.tag {

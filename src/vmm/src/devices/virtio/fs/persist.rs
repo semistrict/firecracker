@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use super::device::{Fs, FsError, PendingRequest};
-use super::{FS_NUM_QUEUES, FS_QUEUE_SIZE};
+use super::{FS_NUM_QUEUES, FS_QUEUE_SIZE, wire};
 use crate::devices::virtio::device::VirtioDeviceType;
 use crate::devices::virtio::persist::{PersistError as VirtioStateError, VirtioDeviceState};
 use crate::snapshot::Persist;
@@ -36,6 +36,10 @@ pub enum FsPersistError {
     Fs(#[from] FsError),
     /// A pending request names queue {0}, which the device does not have
     InvalidPendingQueue(u16),
+    /// A pending request id {0} is invalid or duplicated
+    InvalidPendingId(u64),
+    /// A pending request has an invalid readable length
+    InvalidPendingLength,
 }
 
 impl<'a> Persist<'a> for Fs {
@@ -66,14 +70,26 @@ impl<'a> Persist<'a> for Fs {
             FS_NUM_QUEUES,
             FS_QUEUE_SIZE,
         )?;
-        if let Some((_, request)) = state
-            .pending
-            .iter()
-            .find(|(_, request)| usize::from(request.queue) >= FS_NUM_QUEUES)
-        {
-            return Err(FsPersistError::InvalidPendingQueue(request.queue));
+        let mut pending = BTreeMap::new();
+        for (id, request) in &state.pending {
+            if usize::from(request.queue) >= FS_NUM_QUEUES {
+                return Err(FsPersistError::InvalidPendingQueue(request.queue));
+            }
+            if *id == u64::MAX {
+                return Err(FsPersistError::InvalidPendingId(*id));
+            }
+            let readable_len = request
+                .readable
+                .iter()
+                .try_fold(0usize, |acc, (_, len)| acc.checked_add(*len as usize))
+                .ok_or(FsPersistError::InvalidPendingLength)?;
+            if !(wire::FUSE_IN_HEADER_LEN..=wire::MAX_PAYLOAD_LEN).contains(&readable_len) {
+                return Err(FsPersistError::InvalidPendingLength);
+            }
+            if pending.insert(*id, request.clone()).is_some() {
+                return Err(FsPersistError::InvalidPendingId(*id));
+            }
         }
-        let pending: BTreeMap<u64, PendingRequest> = state.pending.iter().cloned().collect();
         Ok(Fs::new_with_queues(
             state.config.clone(),
             queues,
@@ -116,5 +132,84 @@ mod tests {
         assert_eq!(restored.config, state.config);
         assert!(!restored.is_activated());
         assert_eq!(restored.pending.get(&41), Some(&request));
+    }
+
+    #[test]
+    fn test_restore_rejects_invalid_pending_requests() {
+        let dir = TempDir::new().unwrap();
+        let fs = Fs::new(test_config(&dir)).unwrap();
+        let base_state = fs.save();
+        drop(fs);
+        let mem = default_mem();
+
+        let valid_req = PendingRequest {
+            queue: 1,
+            head: 0,
+            unique: 1,
+            readable: vec![(0x1000, 40)],
+            writable: vec![(0x2000, 64)],
+        };
+
+        // Invalid queue index.
+        let mut bad_queue = base_state.clone();
+        bad_queue.pending.push((
+            1,
+            PendingRequest {
+                queue: 2,
+                ..valid_req.clone()
+            },
+        ));
+        assert!(matches!(
+            Fs::restore(FsConstructorArgs { mem: &mem }, &bad_queue),
+            Err(FsPersistError::InvalidPendingQueue(2))
+        ));
+
+        // u64::MAX id cannot advance next_id.
+        let mut max_id = base_state.clone();
+        max_id.pending.push((u64::MAX, valid_req.clone()));
+        assert!(matches!(
+            Fs::restore(FsConstructorArgs { mem: &mem }, &max_id),
+            Err(FsPersistError::InvalidPendingId(u64::MAX))
+        ));
+
+        // Duplicate id.
+        let mut dup_id = base_state.clone();
+        dup_id.pending.push((7, valid_req.clone()));
+        dup_id.pending.push((7, valid_req.clone()));
+        assert!(matches!(
+            Fs::restore(FsConstructorArgs { mem: &mem }, &dup_id),
+            Err(FsPersistError::InvalidPendingId(7))
+        ));
+
+        // Undersized readable length (< FUSE_IN_HEADER_LEN).
+        let mut too_short = base_state.clone();
+        too_short.pending.push((
+            1,
+            PendingRequest {
+                readable: vec![(0x1000, 16)],
+                ..valid_req.clone()
+            },
+        ));
+        assert!(matches!(
+            Fs::restore(FsConstructorArgs { mem: &mem }, &too_short),
+            Err(FsPersistError::InvalidPendingLength)
+        ));
+
+        // Oversized readable length (> MAX_PAYLOAD_LEN).
+        let mut too_long = base_state;
+        too_long.pending.push((
+            1,
+            PendingRequest {
+                readable: vec![
+                    (0x1000, u32::try_from(wire::MAX_PAYLOAD_LEN).unwrap()),
+                    (0x2000, 1),
+                ],
+                ..valid_req
+            },
+        ));
+        assert!(matches!(
+            Fs::restore(FsConstructorArgs { mem: &mem }, &too_long),
+            Err(FsPersistError::InvalidPendingLength)
+        ));
     }
 }

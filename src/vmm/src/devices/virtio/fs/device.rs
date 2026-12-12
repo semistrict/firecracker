@@ -125,7 +125,10 @@ pub struct Fs {
     pub(crate) backend: Option<UnixStream>,
     /// The backend failed outside the event loop; the next backend event drops it.
     pub(crate) backend_failed: bool,
+    /// Whether `queue_events` and `listener` are currently registered with the event manager.
+    pub(crate) runtime_events_registered: bool,
     replies: ReplyReader,
+    read_buf: Vec<u8>,
     outbound: Vec<u8>,
     outbound_pos: usize,
 
@@ -161,7 +164,10 @@ impl Fs {
         let queue_events = (0..FS_NUM_QUEUES)
             .map(|_| EventFd::new(libc::EFD_NONBLOCK).map_err(FsError::EventFd))
             .collect::<Result<Vec<_>, _>>()?;
-        let next_id = pending.keys().next_back().map_or(0, |id| id + 1);
+        let next_id = pending
+            .keys()
+            .next_back()
+            .map_or(0, |id| id.wrapping_add(1));
         // A restored request never reached a backend, so it is sent again, first.
         let unsent = pending.keys().copied().collect();
         Ok(Self {
@@ -176,7 +182,9 @@ impl Fs {
             listener,
             backend: None,
             backend_failed: false,
+            runtime_events_registered: false,
             replies: ReplyReader::default(),
+            read_buf: Vec::new(),
             outbound: Vec::new(),
             outbound_pos: 0,
             next_id,
@@ -285,6 +293,16 @@ impl Fs {
         self.signal_used_queues();
     }
 
+    /// Drains any final replies a closing backend wrote before hanging up, without taking new
+    /// requests off the guest queues.
+    pub(crate) fn drain_replies_for_hangup(&mut self) {
+        if !self.backend_ready() {
+            return;
+        }
+        self.read_replies();
+        self.signal_used_queues();
+    }
+
     /// Quiesces the backend for a snapshot: sends every encoded request, then a quiesce marker,
     /// and applies replies until the backend echoes the marker. Afterwards every pending request
     /// is one the backend never saw, which a restore sends again. A backend that does not echo
@@ -295,7 +313,7 @@ impl Fs {
         }
         let deadline = Instant::now() + self.quiesce_timeout;
         let marker = self.next_id;
-        self.next_id += 1;
+        self.next_id = self.next_id.wrapping_add(1);
         self.outbound
             .extend_from_slice(&wire::encode_request_header(
                 0,
@@ -328,19 +346,21 @@ impl Fs {
     /// Reads and applies replies until the socket has no more. Returns whether it read anything.
     fn read_replies(&mut self) -> bool {
         let mut read_any = false;
-        let mut chunk = vec![0u8; READ_CHUNK];
+        if self.read_buf.len() != READ_CHUNK {
+            self.read_buf.resize(READ_CHUNK, 0);
+        }
         loop {
             let Some(stream) = self.backend.as_mut() else {
                 return read_any;
             };
-            match stream.read(&mut chunk) {
+            match stream.read(&mut self.read_buf) {
                 Ok(0) => {
                     self.backend_failed = true;
                     return read_any;
                 }
                 Ok(n) => {
                     read_any = true;
-                    self.replies.extend(&chunk[..n]);
+                    self.replies.extend(&self.read_buf[..n]);
                     if !self.apply_replies() {
                         self.backend_failed = true;
                         return read_any;
@@ -382,7 +402,18 @@ impl Fs {
     fn apply_reply(&mut self, id: u64, payload: &[u8]) -> bool {
         if self.quiesce == Some(id) {
             self.quiesce = None;
-            return payload.is_empty();
+            let all_sent_answered = self.pending.len() == self.unsent.len();
+            if !payload.is_empty() || !all_sent_answered {
+                error!(
+                    "virtio-fs {}: invalid quiesce echo (payload={} bytes, unanswered={})",
+                    self.config.fs_id,
+                    payload.len(),
+                    self.pending.len().saturating_sub(self.unsent.len()),
+                );
+                METRICS.protocol_errors.inc();
+                return false;
+            }
+            return true;
         }
         if self.unsent.contains(&id) || !self.pending.contains_key(&id) {
             error!(
@@ -542,7 +573,7 @@ impl Fs {
             }
         };
         let id = self.next_id;
-        self.next_id += 1;
+        self.next_id = self.next_id.wrapping_add(1);
         self.pending.insert(id, request);
         self.encode_pending(id);
     }
@@ -609,7 +640,20 @@ impl Fs {
         let Some(request) = self.pending.get(&id).cloned() else {
             return;
         };
-        let len: usize = request.readable.iter().map(|(_, len)| *len as usize).sum();
+        let Some(len) = request
+            .readable
+            .iter()
+            .try_fold(0usize, |acc, (_, len)| acc.checked_add(*len as usize))
+            .filter(|len| (wire::FUSE_IN_HEADER_LEN..=wire::MAX_PAYLOAD_LEN).contains(len))
+        else {
+            error!(
+                "virtio-fs {}: request {id} has invalid readable length",
+                self.config.fs_id
+            );
+            self.pending.remove(&id);
+            self.complete_with_error(&request, libc::EIO);
+            return;
+        };
         let mut payload = vec![0u8; len];
         if self.read_request(&request, &mut payload).is_err() {
             error!(
@@ -683,13 +727,19 @@ fn listen(path: &str) -> Result<UnixListener, FsError> {
     if let Ok(meta) = std::fs::symlink_metadata(path)
         && meta.file_type().is_socket()
     {
-        if UnixStream::connect(path).is_ok() {
-            return Err(FsError::Listen(
-                path.to_string(),
-                std::io::Error::from(ErrorKind::AddrInUse),
-            ));
+        match UnixStream::connect(path) {
+            Ok(_) => {
+                return Err(FsError::Listen(
+                    path.to_string(),
+                    std::io::Error::from(ErrorKind::AddrInUse),
+                ));
+            }
+            Err(err) if err.kind() == ErrorKind::ConnectionRefused => {
+                std::fs::remove_file(path)
+                    .map_err(|rm_err| FsError::Listen(path.to_string(), rm_err))?;
+            }
+            Err(err) => return Err(FsError::Listen(path.to_string(), err)),
         }
-        let _ = std::fs::remove_file(path);
     }
     let listener =
         UnixListener::bind(path).map_err(|err| FsError::Listen(path.to_string(), err))?;
@@ -878,14 +928,14 @@ pub(crate) mod tests {
         h.vq.avail.idx.set(avail + 1);
     }
 
-    fn fuse_request(unique: u64) -> Vec<u8> {
+    pub(crate) fn fuse_request(unique: u64) -> Vec<u8> {
         let mut request = vec![0u8; wire::FUSE_IN_HEADER_LEN];
         request[0..4].copy_from_slice(&40u32.to_le_bytes());
         request[8..16].copy_from_slice(&unique.to_le_bytes());
         request
     }
 
-    fn read_frame(backend: &mut UnixStream) -> (u64, u32, Vec<u8>) {
+    pub(crate) fn read_frame(backend: &mut UnixStream) -> (u64, u32, Vec<u8>) {
         let mut header = [0u8; wire::REQUEST_HEADER_LEN];
         backend.read_exact(&mut header).unwrap();
         let len = u32::from_le_bytes(header[0..4].try_into().unwrap()) as usize;
@@ -896,7 +946,7 @@ pub(crate) mod tests {
         (id, capacity, payload)
     }
 
-    fn send_reply(backend: &mut UnixStream, id: u64, payload: &[u8]) {
+    pub(crate) fn send_reply(backend: &mut UnixStream, id: u64, payload: &[u8]) {
         backend
             .write_all(&wire::encode_reply_header(payload.len(), id))
             .unwrap();
@@ -969,5 +1019,47 @@ pub(crate) mod tests {
         assert!(h.fs.pending.is_empty());
         assert!(h.fs.backend_failed);
         assert_eq!(h.vq.used.ring[0].get().len, 16);
+    }
+
+    /// A backend that echoes the quiesce marker while a sent request is still unanswered violates
+    /// the quiesce protocol: the device must fail the unanswered request with EIO rather than
+    /// keeping it in `pending` (which would replay it on restore).
+    #[test]
+    fn test_prepare_save_rejects_early_quiesce_echo_with_unanswered_request() {
+        let dir = TempDir::new().unwrap();
+        let mem = default_mem();
+        let mut h = harness(&dir, &mem);
+        queue_request(&h, &mem, 0, &fuse_request(5), 64);
+        h.fs.process_backend_io();
+
+        let mut backend = h.backend.try_clone().unwrap();
+        let early_echo = std::thread::spawn(move || {
+            let (_req_id, _, _) = read_frame(&mut backend);
+            let mut header = [0u8; wire::REQUEST_HEADER_LEN];
+            backend.read_exact(&mut header).unwrap();
+            let marker = u64::from_le_bytes(header[8..16].try_into().unwrap());
+            send_reply(&mut backend, marker, &[]);
+        });
+        h.fs.quiesce_for_save();
+        early_echo.join().unwrap();
+
+        assert!(h.fs.pending.is_empty());
+        assert!(h.fs.backend_failed);
+        assert_eq!(h.vq.used.idx.get(), 1);
+        let mut reply = [0u8; 16];
+        mem.read_slice(&mut reply, GuestAddress(0x8000)).unwrap();
+        assert_eq!(reply, wire::fuse_error_reply(5, libc::EIO));
+    }
+
+    #[test]
+    fn test_listen_refuses_live_socket_and_replaces_stale_socket() {
+        let dir = TempDir::new().unwrap();
+        let cfg = test_config(&dir);
+        let live = Fs::new(cfg.clone()).unwrap();
+        let err = Fs::new(cfg.clone()).unwrap_err();
+        assert!(matches!(err, FsError::Listen(_, ref io) if io.kind() == ErrorKind::AddrInUse));
+        drop(live);
+        // The stale socket file left behind on disk is replaced cleanly.
+        let _rebound = Fs::new(cfg).unwrap();
     }
 }

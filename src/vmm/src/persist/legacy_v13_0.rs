@@ -50,12 +50,12 @@ pub struct MicrovmState {
     kvm_state: KvmState,
     vm_state: VmState,
     vcpu_states: Vec<VcpuState>,
-    device_states: DevicesStateV12_1,
+    device_states: DevicesStateV13_0,
 }
 
 #[derive(Debug, Deserialize)]
-struct DevicesStateV12_1 {
-    virtio_state: VirtioDevicesStateV12_1,
+struct DevicesStateV13_0 {
+    virtio_state: VirtioDevicesStateV13_0,
     mmio_platform_state: MMIOPlatformDevicesState,
     acpi_state: ACPIDeviceManagerState,
     serial_state: Option<SerialState>,
@@ -63,13 +63,13 @@ struct DevicesStateV12_1 {
 
 #[derive(Debug, Deserialize)]
 #[allow(clippy::large_enum_variant)]
-enum VirtioDevicesStateV12_1 {
-    Mmio(MmioDeviceStatesV12_1),
-    Pci(PciDevicesStateV12_1),
+enum VirtioDevicesStateV13_0 {
+    Mmio(MmioDeviceStatesV13_0),
+    Pci(PciDevicesStateV13_0),
 }
 
 #[derive(Debug, Deserialize)]
-struct MmioDeviceStatesV12_1 {
+struct MmioDeviceStatesV13_0 {
     block_devices: Vec<MmioVirtioDeviceState<BlockState>>,
     net_devices: Vec<MmioVirtioDeviceState<NetState>>,
     vsock_device: Option<MmioVirtioDeviceState<VsockState>>,
@@ -81,7 +81,7 @@ struct MmioDeviceStatesV12_1 {
 }
 
 #[derive(Debug, Deserialize)]
-struct PciDevicesStateV12_1 {
+struct PciDevicesStateV13_0 {
     block_devices: Vec<PciVirtioDeviceState<BlockState>>,
     net_devices: Vec<PciVirtioDeviceState<NetState>>,
     vsock_device: Option<PciVirtioDeviceState<VsockState>>,
@@ -99,7 +99,7 @@ impl From<MicrovmState> for crate::persist::MicrovmState {
     fn from(state: MicrovmState) -> Self {
         let devices = state.device_states;
         let virtio_state = match devices.virtio_state {
-            VirtioDevicesStateV12_1::Mmio(d) => VirtioDevicesState::Mmio(DeviceStates {
+            VirtioDevicesStateV13_0::Mmio(d) => VirtioDevicesState::Mmio(DeviceStates {
                 block_devices: d.block_devices,
                 net_devices: d.net_devices,
                 vsock_device: d.vsock_device,
@@ -110,7 +110,7 @@ impl From<MicrovmState> for crate::persist::MicrovmState {
                 memory_device: d.memory_device,
                 fs_devices: Vec::new(),
             }),
-            VirtioDevicesStateV12_1::Pci(d) => VirtioDevicesState::Pci(PciDevicesState {
+            VirtioDevicesStateV13_0::Pci(d) => VirtioDevicesState::Pci(PciDevicesState {
                 block_devices: d.block_devices,
                 net_devices: d.net_devices,
                 vsock_device: d.vsock_device,
