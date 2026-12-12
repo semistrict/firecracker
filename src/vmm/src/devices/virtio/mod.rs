@@ -17,6 +17,7 @@ pub mod block;
 pub mod device;
 #[cfg(feature = "cladefs")]
 pub mod extent;
+pub mod fs;
 pub mod generated;
 mod iov_deque;
 pub mod iovec;

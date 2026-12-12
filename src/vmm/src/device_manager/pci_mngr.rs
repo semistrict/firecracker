@@ -17,6 +17,8 @@ use crate::devices::virtio::balloon::persist::{BalloonConstructorArgs, BalloonSt
 use crate::devices::virtio::block::device::Block;
 use crate::devices::virtio::block::persist::{BlockConstructorArgs, BlockState};
 use crate::devices::virtio::device::{VirtioDevice, VirtioDeviceId, VirtioDeviceType};
+use crate::devices::virtio::fs::device::Fs;
+use crate::devices::virtio::fs::persist::{FsConstructorArgs, FsState};
 use crate::devices::virtio::mem::VirtioMem;
 use crate::devices::virtio::mem::persist::{VirtioMemConstructorArgs, VirtioMemState};
 use crate::devices::virtio::net::Net;
@@ -340,6 +342,9 @@ pub struct PciDevicesState {
     #[serde(default)]
     pub extent_devices:
         Vec<VirtioDeviceState<crate::devices::virtio::extent::persist::ExtentState>>,
+    /// virtio-fs device states. Present from snapshot version 13.1.0: 13.0 is read with
+    /// `persist::legacy_v13_0`'s copy of this struct, which ends before this field.
+    pub fs_devices: Vec<VirtioDeviceState<FsState>>,
 }
 
 pub struct PciDevicesConstructorArgs<'a> {
@@ -481,6 +486,16 @@ impl<'a> Persist<'a> for PciDevices {
                     let device_state = pmem_dev.save();
                     state.pmem_devices.push(VirtioDeviceState {
                         device_id: pmem_dev.config.id.clone(),
+                        sbdf,
+                        device_state,
+                        transport_state,
+                    });
+                }
+                VirtioDeviceType::Fs => {
+                    let fs_dev = locked_virtio_dev.as_mut_any().downcast_mut::<Fs>().unwrap();
+                    let device_state = fs_dev.save();
+                    state.fs_devices.push(VirtioDeviceState {
+                        device_id: fs_dev.config.fs_id.clone(),
                         sbdf,
                         device_state,
                         transport_state,
@@ -728,6 +743,27 @@ impl<'a> Persist<'a> for PciDevices {
                     constructor_args.event_manager,
                 )?
             }
+        }
+
+        for fs_state in &state.fs_devices {
+            let device = Arc::new(Mutex::new(Fs::restore(
+                FsConstructorArgs { mem },
+                &fs_state.device_state,
+            )?));
+
+            constructor_args
+                .vm_resources
+                .fs
+                .configs
+                .push(fs_state.device_state.config.clone());
+
+            pci_devices.restore_pci_device(
+                constructor_args.vm,
+                device,
+                &fs_state.device_id,
+                &fs_state.transport_state,
+                constructor_args.event_manager,
+            )?
         }
 
         if let Some(memory_device) = &state.memory_device {

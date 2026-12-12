@@ -220,6 +220,7 @@ fn validate_supported_devices(vm_resources: &VmResources) -> Result<(), EnclaveB
     for (present, name) in [
         (vm_resources.balloon.get().is_some(), "balloon"),
         (!vm_resources.pmem.configs.is_empty(), "pmem"),
+        (!vm_resources.fs.configs.is_empty(), "virtio-fs"),
         (vm_resources.memory_hotplug.is_some(), "memory hotplug"),
         (has_vhost_user_block, "vhost-user block"),
     ] {
