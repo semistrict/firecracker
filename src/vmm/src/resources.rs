@@ -26,6 +26,7 @@ use crate::vmm_config::cladefs::{CladefsBuilder, CladefsConfigError, CladefsDevi
 use crate::vmm_config::drive::*;
 use crate::vmm_config::enclave::EnclaveConfig;
 use crate::vmm_config::entropy::*;
+use crate::vmm_config::fs::{FsBuilder, FsConfig, FsConfigError};
 use crate::vmm_config::instance_info::InstanceInfo;
 use crate::vmm_config::machine_config::{MachineConfig, MachineConfigError, MachineConfigUpdate};
 use crate::vmm_config::memory_hotplug::{MemoryHotplugConfig, MemoryHotplugConfigError};
@@ -73,6 +74,8 @@ pub enum ResourcesError {
     /// Extent-store device error: {0}
     #[cfg(feature = "cladefs")]
     CladefsConfig(#[from] CladefsConfigError),
+    /// virtio-fs device error: {0}
+    FsConfig(#[from] FsConfigError),
     /// Memory hotplug config error: {0}
     MemoryHotplugConfig(#[from] MemoryHotplugConfigError),
     /// Memory backend error: {0}
@@ -109,6 +112,8 @@ pub struct VmmConfig {
     #[cfg(feature = "cladefs")]
     #[serde(default, rename = "cladefs", skip_serializing_if = "Vec::is_empty")]
     pub cladefs_devices: Vec<CladefsDeviceConfig>,
+    #[serde(default, rename = "fs", skip_serializing_if = "Vec::is_empty")]
+    pub fs_devices: Vec<FsConfig>,
     #[serde(skip)]
     pub serial_config: Option<SerialConfig>,
     pub memory_hotplug: Option<MemoryHotplugConfig>,
@@ -143,6 +148,8 @@ pub struct VmResources {
     /// The extent-store device configs.
     #[cfg(feature = "cladefs")]
     pub cladefs: CladefsBuilder,
+    /// The virtio-fs device configs.
+    pub fs: FsBuilder,
     /// The memory hotplug configuration.
     pub memory_hotplug: Option<MemoryHotplugConfig>,
     /// The handler a booted VM's memory is handed to, as a restored VM's is (`Uffd`).
@@ -258,6 +265,10 @@ impl VmResources {
         #[cfg(feature = "cladefs")]
         for extent_config in vmm_config.cladefs_devices.into_iter() {
             resources.cladefs.insert(extent_config)?;
+        }
+
+        for fs_config in vmm_config.fs_devices.into_iter() {
+            resources.build_fs_device(fs_config)?;
         }
 
         if let Some(serial_cfg) = vmm_config.serial_config {
@@ -437,6 +448,11 @@ impl VmResources {
         self.pmem.build(body, has_block_root)
     }
 
+    /// Builds a virtio-fs device to be attached when the VM starts.
+    pub fn build_fs_device(&mut self, body: FsConfig) -> Result<(), FsConfigError> {
+        self.fs.insert(body)
+    }
+
     /// Sets the memory hotplug configuration.
     pub fn set_memory_hotplug_config(
         &mut self,
@@ -609,6 +625,7 @@ impl From<&VmResources> for VmmConfig {
             pmem_devices: resources.pmem.configs.clone(),
             #[cfg(feature = "cladefs")]
             cladefs_devices: resources.cladefs.configs.clone(),
+            fs_devices: resources.fs.configs.clone(),
             // serial_config is marked serde(skip) so that it doesnt end up in snapshots.
             serial_config: None,
             memory_hotplug: resources.memory_hotplug.clone(),
@@ -730,6 +747,7 @@ mod tests {
             pmem: Default::default(),
             #[cfg(feature = "cladefs")]
             cladefs: Default::default(),
+            fs: Default::default(),
             pci_enabled: false,
             serial_out_path: None,
             serial_rate_limiter_cfg: None,

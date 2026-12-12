@@ -135,6 +135,7 @@ impl From<DeviceStatesV12> for DeviceStates {
                 })
                 .collect(),
             memory_device: state.memory_device,
+            fs_devices: Vec::new(),
         }
     }
 }
@@ -174,6 +175,7 @@ impl From<PciDevicesStateV12> for PciDevicesState {
             memory_device: state.memory_device,
             #[cfg(feature = "cladefs")]
             extent_devices: Vec::new(),
+            fs_devices: Vec::new(),
         }
     }
 }
@@ -396,9 +398,13 @@ impl<'a> MicrovmStateV12Ref<'a> {
     }
 }
 
-/// Returns whether `state` requires snapshot format `13.0.0` (uses a backend-served pmem device,
-/// or under `cladefs`, has any extent-store devices). Otherwise it serializes in format `12.0.0`.
+/// Returns whether `state` requires snapshot format 13 (uses a backend-served pmem device, a
+/// virtio-fs device, or under `cladefs`, has any extent-store devices). Otherwise it serializes in
+/// format `12.0.0`.
 pub fn needs_v13(state: &MicrovmState) -> bool {
+    if super::legacy_v13_0::has_fs_devices(state) {
+        return true;
+    }
     match &state.device_states.virtio_state {
         VirtioDevicesState::Mmio(mmio) => mmio
             .pmem_devices
@@ -424,8 +430,12 @@ pub fn save_microvm_state<W: Write>(
     state: &MicrovmState,
     writer: &mut W,
 ) -> Result<(), SnapshotError> {
-    if needs_v13(state) {
+    if super::legacy_v13_0::has_fs_devices(state) {
         Snapshot::new(state).save(writer)
+    } else if needs_v13(state) {
+        // 13.0 has no room for virtio-fs devices, and the state has none.
+        let v13_0 = super::legacy_v13_0::MicrovmStateRef::from(state);
+        Snapshot::with_version(v13_0, super::legacy_v13_0::SNAPSHOT_VERSION_V13_0).save(writer)
     } else {
         let v12 = MicrovmStateV12Ref::from_state(state);
         Snapshot::with_version(v12, SNAPSHOT_VERSION_V12).save(writer)
@@ -466,7 +476,9 @@ pub(crate) fn load_microvm_state_without_crc_check(
                         snapshot.header.version.clone(),
                     ));
                 }
-                return Ok(snapshot);
+                if snapshot.header.version >= super::legacy_v13_0::FS_MIN_SNAPSHOT_VERSION {
+                    return Ok(snapshot);
+                }
             }
             if snapshot.header.version.major != LEGACY_V12_MAJOR {
                 return Err(SnapshotError::InvalidFormatVersion(
@@ -480,6 +492,18 @@ pub(crate) fn load_microvm_state_without_crc_check(
         }
         Err(err) => Some(err),
     };
+
+    // A 13.0 snapshot has the layout before virtio-fs devices.
+    if let Ok(snapshot) = bitcode::deserialize::<Snapshot<super::legacy_v13_0::MicrovmState>>(buf)
+        && snapshot.header.magic == SNAPSHOT_MAGIC_ID
+        && snapshot.header.version.major == SNAPSHOT_VERSION.major
+        && snapshot.header.version < super::legacy_v13_0::FS_MIN_SNAPSHOT_VERSION
+    {
+        return Ok(Snapshot {
+            header: snapshot.header,
+            data: snapshot.data.into(),
+        });
+    }
 
     match bitcode::deserialize::<Snapshot<MicrovmStateV12>>(buf) {
         Ok(snapshot) => {
@@ -510,6 +534,13 @@ pub(crate) fn get_microvm_state_format_version(data_buf: &[u8]) -> Result<Versio
         Ok(_) => None,
         Err(err) => Some(err),
     };
+
+    if let Ok(snapshot) =
+        bitcode::deserialize::<Snapshot<super::legacy_v13_0::MicrovmState>>(data_buf)
+        && snapshot.header.version.major != LEGACY_V12_MAJOR
+    {
+        return Ok(snapshot.header.version);
+    }
 
     match bitcode::deserialize::<Snapshot<MicrovmStateV12>>(data_buf) {
         Ok(snapshot) => Ok(snapshot.header.version),
@@ -858,10 +889,13 @@ mod tests {
 
             assert_eq!(
                 get_format_version(&mut Cursor::new(&buf)).unwrap(),
-                SNAPSHOT_VERSION
+                crate::persist::legacy_v13_0::SNAPSHOT_VERSION_V13_0
             );
             let loaded = load_microvm_state(&mut Cursor::new(&buf)).unwrap();
-            assert_eq!(loaded.version(), &SNAPSHOT_VERSION);
+            assert_eq!(
+                loaded.version(),
+                &crate::persist::legacy_v13_0::SNAPSHOT_VERSION_V13_0
+            );
             match &loaded.data.device_states.virtio_state {
                 VirtioDevicesState::Mmio(s) => {
                     assert_eq!(s.pmem_devices[0].device_state.config.size_mib, Some(64));
@@ -940,10 +974,13 @@ mod tests {
         save_microvm_state(&state, &mut buf).unwrap();
         assert_eq!(
             get_format_version(&mut Cursor::new(&buf)).unwrap(),
-            SNAPSHOT_VERSION
+            crate::persist::legacy_v13_0::SNAPSHOT_VERSION_V13_0
         );
         let loaded = load_microvm_state(&mut Cursor::new(&buf)).unwrap();
-        assert_eq!(loaded.version(), &SNAPSHOT_VERSION);
+        assert_eq!(
+            loaded.version(),
+            &crate::persist::legacy_v13_0::SNAPSHOT_VERSION_V13_0
+        );
         match &loaded.data.device_states.virtio_state {
             VirtioDevicesState::Pci(pci) => assert_eq!(pci.extent_devices.len(), 1),
             VirtioDevicesState::Mmio(_) => panic!("expected PCI state"),
@@ -973,13 +1010,13 @@ mod tests {
             Err(SnapshotError::InvalidMagic(0xDEAD_BEEF))
         ));
 
-        // Unsupported major versions (11 and 14) and future minor (13.1) on both v12 and v13
+        // Unsupported major versions (11 and 14) and future minor (13.2) on both v12 and v13
         // wire layouts.
         let v13_state = mmio_state_with_pmem(backend_pmem_state("disk", 64));
         for bad_ver in [
             Version::new(11, 0, 0),
             Version::new(14, 0, 0),
-            Version::new(13, 1, 0),
+            Version::new(13, 2, 0),
         ] {
             let snap_v12 = Snapshot::with_version(v12_owned_from(&state), bad_ver.clone());
             let data = bitcode::serialize(&snap_v12).unwrap();

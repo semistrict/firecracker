@@ -41,6 +41,7 @@ use crate::devices::virtio::balloon::BalloonError;
 use crate::devices::virtio::block::BlockError;
 use crate::devices::virtio::block::device::Block;
 use crate::devices::virtio::device::{VirtioDevice, VirtioDeviceId, VirtioDeviceType};
+use crate::devices::virtio::fs::persist::FsPersistError;
 use crate::devices::virtio::mem::persist::VirtioMemPersistError;
 use crate::devices::virtio::net::Net;
 use crate::devices::virtio::net::persist::NetPersistError;
@@ -706,6 +707,8 @@ pub enum DevicePersistError {
     Entropy(#[from] EntropyPersistError),
     /// Pmem: {0}
     Pmem(#[from] PmemPersistError),
+    /// virtio-fs: {0}
+    Fs(#[from] FsPersistError),
     /// virtio-mem: {0}
     VirtioMem(#[from] VirtioMemPersistError),
     /// Extent-store device: {0}
