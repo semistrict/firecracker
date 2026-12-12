@@ -152,6 +152,7 @@ use crate::devices::virtio::balloon::{
 use crate::devices::virtio::block::BlockError;
 use crate::devices::virtio::block::device::Block;
 use crate::devices::virtio::device::{VirtioDevice, VirtioDeviceId, VirtioDeviceType};
+use crate::devices::virtio::fs::device::Fs;
 use crate::devices::virtio::mem::device::VirtioMem;
 use crate::devices::virtio::mem::{VIRTIO_MEM_DEV_ID, VirtioMemError, VirtioMemStatus};
 use crate::devices::virtio::net::Net;
@@ -384,6 +385,7 @@ impl Vmm {
         let mut pmem = Vec::new();
         #[cfg(feature = "cladefs")]
         let mut extent = Vec::new();
+        let mut fs = Vec::new();
         let mut balloon = None;
         let mut vsock = None;
         let mut entropy = None;
@@ -413,6 +415,11 @@ impl Vmm {
                 VirtioDeviceType::Pmem => {
                     if let Some(p) = device.as_any().downcast_ref::<Pmem>() {
                         pmem.push(p.config.clone());
+                    }
+                }
+                VirtioDeviceType::Fs => {
+                    if let Some(f) = device.as_any().downcast_ref::<Fs>() {
+                        fs.push(f.config.clone());
                     }
                 }
                 VirtioDeviceType::Balloon => {
@@ -474,6 +481,7 @@ impl Vmm {
             pmem_devices: pmem,
             #[cfg(feature = "cladefs")]
             cladefs_devices: extent,
+            fs_devices: fs,
             // serial_config is marked serde(skip) so that it doesnt end up in snapshots
             serial_config: None,
             memory_hotplug,

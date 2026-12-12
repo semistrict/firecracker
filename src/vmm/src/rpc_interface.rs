@@ -35,6 +35,7 @@ use crate::vmm_config::cladefs::{
 use crate::vmm_config::drive::{BlockDeviceConfig, BlockDeviceUpdateConfig, DriveError};
 use crate::vmm_config::enclave::{EnclaveConfig, EnclaveConfigError};
 use crate::vmm_config::entropy::{EntropyDeviceConfig, EntropyDeviceError};
+use crate::vmm_config::fs::{FsConfig, FsConfigError};
 use crate::vmm_config::instance_info::InstanceInfo;
 use crate::vmm_config::machine_config::{MachineConfig, MachineConfigError, MachineConfigUpdate};
 use crate::vmm_config::memory_hotplug::{
@@ -93,6 +94,9 @@ pub enum VmmAction {
     InsertBlockDevice(BlockDeviceConfig),
     /// Add a virtio-pmem device.
     InsertPmemDevice(PmemConfig),
+    /// Add a virtio-fs device, or replace the one with the same id. This action can only be
+    /// called before the microVM has booted.
+    InsertFsDevice(FsConfig),
     /// Update an existing pmem device's rate limiter.
     UpdatePmemDevice(PmemDeviceUpdateConfig),
     /// Add cladefs's extent-store device, or replace the one with its ID. This action can only be
@@ -199,6 +203,8 @@ pub enum VmmActionError {
     /// Extent-store device config error: {0}
     #[cfg(feature = "cladefs")]
     CladefsConfig(#[from] CladefsConfigError),
+    /// virtio-fs config error: {0}
+    FsConfig(#[from] FsConfigError),
     /// Memory hotplug config error: {0}
     MemoryHotplugConfig(#[from] MemoryHotplugConfigError),
     /// Memory hotplug update error: {0}
@@ -511,6 +517,7 @@ impl<'a> PrebootApiController<'a> {
             InsertPmemDevice(config) => self.insert_pmem_device(config),
             #[cfg(feature = "cladefs")]
             InsertCladefsDevice(config) => self.insert_cladefs_device(config),
+            InsertFsDevice(config) => self.insert_fs_device(config),
             InsertNetworkDevice(config) => self.insert_net_device(config),
             LoadSnapshot(config) => self
                 .load_snapshot(&config)
@@ -617,6 +624,14 @@ impl<'a> PrebootApiController<'a> {
             .build_pmem_device(cfg)
             .map(|()| VmmData::Empty)
             .map_err(VmmActionError::PmemConfig)
+    }
+
+    fn insert_fs_device(&mut self, cfg: FsConfig) -> Result<VmmData, VmmActionError> {
+        self.boot_path = true;
+        self.vm_resources
+            .build_fs_device(cfg)
+            .map(|()| VmmData::Empty)
+            .map_err(VmmActionError::FsConfig)
     }
 
     fn set_balloon_device(&mut self, cfg: BalloonDeviceConfig) -> Result<VmmData, VmmActionError> {
@@ -967,6 +982,7 @@ impl RuntimeApiController {
             | SetEntropyDevice(_)
             | SetMemoryHotplugDevice(_)
             | SetMemoryBackend(_)
+            | InsertFsDevice(_)
             | StartMicroVm
             | UpdateMachineConfiguration(_) => Err(VmmActionError::OperationNotSupportedPostBoot),
             #[cfg(feature = "cladefs")]

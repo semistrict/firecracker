@@ -36,6 +36,7 @@ use crate::memory_backend::{self, MemoryBackend};
 use crate::resources::VmResources;
 use crate::seccomp::BpfThreadMap;
 mod legacy_v12;
+mod legacy_v13_0;
 use crate::utils::u64_to_usize;
 use crate::vmm_config::boot_source::BootSourceConfig;
 use crate::vmm_config::instance_info::InstanceInfo;
@@ -181,8 +182,12 @@ pub enum CreateSnapshotError {
     MemoryBackend(#[from] crate::memory_backend::MemoryBackendError),
 }
 
-/// Snapshot version
-pub const SNAPSHOT_VERSION: Version = Version::new(13, 0, 0);
+/// Snapshot version.
+///
+/// 13.1.0: the device states end with `fs_devices`, the VM's virtio-fs devices. A state without
+/// them is still written in 13.0.0's layout (see `legacy_v13_0`), or 12.0.0's when it needs
+/// nothing of 13.
+pub const SNAPSHOT_VERSION: Version = Version::new(13, 1, 0);
 
 /// What making a snapshot gave besides its files.
 #[derive(Debug, Default)]

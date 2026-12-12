@@ -32,6 +32,7 @@ use crate::device_manager::{
 use crate::devices::virtio::balloon::Balloon;
 use crate::devices::virtio::block::device::Block;
 use crate::devices::virtio::device::VirtioDevice;
+use crate::devices::virtio::fs::device::Fs;
 use crate::devices::virtio::mem::{VIRTIO_MEM_DEFAULT_SLOT_SIZE_MIB, VirtioMem};
 use crate::devices::virtio::net::Net;
 use crate::devices::virtio::pmem::device::{BackendPmem, Pmem, PmemError};
@@ -57,6 +58,7 @@ use crate::vmm_config::boot_source::{
 };
 #[cfg(feature = "cladefs")]
 use crate::vmm_config::cladefs::CladefsDeviceConfig;
+use crate::vmm_config::fs::FsConfig;
 use crate::vmm_config::instance_info::{InstanceInfo, VmState};
 use crate::vmm_config::machine_config::{MachineConfig, MachineConfigError};
 use crate::vmm_config::memory_hotplug::MemoryHotplugConfig;
@@ -103,6 +105,8 @@ pub enum StartMicrovmError {
     /// Cannot start the thread that starts extent-store devices' threads: {0}
     #[cfg(feature = "cladefs")]
     ExtentThreads(io::Error),
+    /// Cannot create virtio-fs device: {0}
+    CreateFsDevice(#[from] crate::devices::virtio::fs::device::FsError),
     /// Error creating legacy device: {0}
     #[cfg(target_arch = "x86_64")]
     CreateLegacyDevice(device_manager::legacy::LegacyDeviceError),
@@ -321,6 +325,13 @@ pub fn build_microvm_for_boot(
         &pmem_windows,
         event_manager,
         vm_resources.pci_enabled,
+    )?;
+    attach_fs_devices(
+        &mut device_manager,
+        &vm,
+        &mut boot_cmdline,
+        &vm_resources.fs.configs,
+        event_manager,
     )?;
 
     if let Some(unix_vsock) = vm_resources.vsock.get() {
@@ -1077,6 +1088,21 @@ fn attach_extent_devices(
     }
     if !windows.is_empty() {
         cmdline.insert_str(format!("virtio_extent.windows={}", windows.join(",")))?;
+    }
+    Ok(())
+}
+
+fn attach_fs_devices(
+    device_manager: &mut DeviceManager,
+    vm: &Vm,
+    cmdline: &mut LoaderKernelCmdline,
+    configs: &[FsConfig],
+    event_manager: &mut EventManager,
+) -> Result<(), StartMicrovmError> {
+    for config in configs {
+        let id = config.fs_id.clone();
+        let device = Arc::new(Mutex::new(Fs::new(config.clone())?));
+        device_manager.attach_boot_virtio_device(vm, id, device, cmdline, event_manager, false)?;
     }
     Ok(())
 }

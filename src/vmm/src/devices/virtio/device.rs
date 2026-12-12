@@ -81,6 +81,7 @@ pub enum VirtioDeviceType {
     /// cladefs's extent-store device: "FX", outside the IDs OASIS assigns.
     #[cfg(feature = "cladefs")]
     Extent = 0x4658,
+    Fs = virtio_ids::VIRTIO_ID_FS as VirtioDeviceTypeRepr,
 }
 
 /// Unique identifier for a virtio device: its type and string ID.

@@ -81,6 +81,7 @@ use super::{DEFAULT_INSTANCE_ID, FcLineWriter, INSTANCE_ID};
 use crate::devices::legacy;
 use crate::devices::virtio::balloon::metrics as balloon_metrics;
 use crate::devices::virtio::block::virtio::metrics as block_metrics;
+use crate::devices::virtio::fs::metrics as fs_metrics;
 use crate::devices::virtio::mem::metrics as virtio_mem_metrics;
 use crate::devices::virtio::net::metrics as net_metrics;
 use crate::devices::virtio::pmem::metrics as pmem_metrics;
@@ -471,6 +472,10 @@ pub struct PutRequestsMetrics {
     pub pmem_count: SharedIncMetric,
     /// Number of failures in attaching a pmem device.
     pub pmem_fails: SharedIncMetric,
+    /// Number of PUTs configuring a virtio-fs device.
+    pub fs_count: SharedIncMetric,
+    /// Number of failures in configuring a virtio-fs device.
+    pub fs_fails: SharedIncMetric,
     /// Number of PUTs to /serial
     pub serial_count: SharedIncMetric,
     /// Number of failed PUTs to /serial
@@ -508,6 +513,8 @@ impl PutRequestsMetrics {
             enclave_fails: SharedIncMetric::new(),
             pmem_count: SharedIncMetric::new(),
             pmem_fails: SharedIncMetric::new(),
+            fs_count: SharedIncMetric::new(),
+            fs_fails: SharedIncMetric::new(),
             serial_count: SharedIncMetric::new(),
             serial_fails: SharedIncMetric::new(),
             hotplug_memory_count: SharedIncMetric::new(),
@@ -988,6 +995,7 @@ create_serialize_proxy!(BalloonMetricsSerializeProxy, balloon_metrics);
 create_serialize_proxy!(EntropyMetricsSerializeProxy, entropy_metrics);
 create_serialize_proxy!(VsockMetricsSerializeProxy, vsock_metrics);
 create_serialize_proxy!(PmemMetricsSerializeProxy, pmem_metrics);
+create_serialize_proxy!(FsMetricsSerializeProxy, fs_metrics);
 create_serialize_proxy!(LegacyDevMetricsSerializeProxy, legacy);
 create_serialize_proxy!(MemoryHotplugSerializeProxy, virtio_mem_metrics);
 
@@ -1047,6 +1055,9 @@ pub struct FirecrackerMetrics {
     /// Metrics related to virtio-pmem entropy device.
     pub pmem_ser: PmemMetricsSerializeProxy,
     #[serde(flatten)]
+    /// Metrics related to virtio-fs devices.
+    pub fs_ser: FsMetricsSerializeProxy,
+    #[serde(flatten)]
     /// Vhost-user device related metrics.
     pub vhost_user_ser: VhostUserMetricsSerializeProxy,
     /// Interrupt related metrics
@@ -1081,6 +1092,7 @@ impl FirecrackerMetrics {
             vsock_ser: VsockMetricsSerializeProxy {},
             entropy_ser: EntropyMetricsSerializeProxy {},
             pmem_ser: PmemMetricsSerializeProxy {},
+            fs_ser: FsMetricsSerializeProxy {},
             vhost_user_ser: VhostUserMetricsSerializeProxy {},
             interrupts: InterruptMetrics::new(),
             memory_hotplug_ser: MemoryHotplugSerializeProxy {},
