@@ -132,5 +132,10 @@ pub const MEM_64BIT_DEVICES_START: u64 = MMIO64_MEM_START;
 pub const MEM_64BIT_DEVICES_SIZE: u64 = MMIO64_MEM_SIZE;
 /// First address past the 64-bit MMIO gap
 pub const FIRST_ADDR_PAST_64BITS_MMIO: u64 = MMIO64_MEM_START + MMIO64_MEM_SIZE;
-/// Size of the memory past 64-bit MMIO gap
+/// Size of the memory past the 64-bit MMIO gap.
+#[cfg(not(feature = "cladefs"))]
 pub const PAST_64BITS_MMIO_SIZE: u64 = 512 << 30;
+/// Leave room for multi-terabyte backend pmem disks below the 44-bit boundary.
+/// This is address space, not RAM. Keep the base fixed for existing guests.
+#[cfg(feature = "cladefs")]
+pub const PAST_64BITS_MMIO_SIZE: u64 = (1 << 44) - FIRST_ADDR_PAST_64BITS_MMIO;

@@ -96,6 +96,9 @@ pub enum StartMicrovmError {
     CreateNetDevice(crate::devices::virtio::net::NetError),
     /// Cannot create pmem device: {0}
     CreatePmemDevice(#[from] crate::devices::virtio::pmem::device::PmemError),
+    /// Backend pmem ends at {0:#x}, beyond the guest CPU's physical address space
+    #[cfg(all(feature = "cladefs", target_arch = "x86_64"))]
+    PmemAddressWidth(u64),
     /// Cannot create extent-store device: {0}
     #[cfg(feature = "cladefs")]
     CreateExtentDevice(#[from] crate::devices::virtio::extent::ExtentError),
@@ -236,6 +239,28 @@ pub fn build_microvm_for_boot(
         uffd,
         memory_backend,
     } = allocate_guest_memory(&vm, vm_resources, seccomp_filters)?;
+    // The CPU template may expose fewer address bits than KVM supports. Check
+    // the actual placements, including any devices allocated before the disks.
+    #[cfg(all(feature = "cladefs", target_arch = "x86_64"))]
+    if let Some(end) = pmem
+        .values()
+        .map(|p| p.config_space.start + p.config_space.size)
+        .max()
+    {
+        use crate::cpu_config::x86_64::apply_template_to_cpuid;
+        use crate::cpu_config::x86_64::cpuid::{Cpuid, CpuidKey, CpuidTrait};
+
+        let cpuid = Cpuid::try_from(vm.kvm().supported_cpuid.clone())
+            .map_err(GuestConfigError::from)?;
+        let cpuid = apply_template_to_cpuid(cpuid, &cpu_template)?;
+        let bits = cpuid
+            .get(&CpuidKey::leaf(0x80000008))
+            .map(|entry| entry.result.eax & 0xff)
+            .ok_or(StartMicrovmError::PmemAddressWidth(end))?;
+        if (end - 1).ilog2() >= bits {
+            return Err(StartMicrovmError::PmemAddressWidth(end));
+        }
+    }
     vm.register_dram_memory_regions(dram)?;
     vm.set_uffd(uffd);
     vm.set_memory_backend(memory_backend);

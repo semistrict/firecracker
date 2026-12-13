@@ -133,6 +133,27 @@ pub struct KvmMemSlot {
 }
 
 impl KvmMemSlot {
+    fn map(
+        vm: &Arc<KvmVm>,
+        start: u64,
+        mmap: &PmemMmap,
+        flags: u32,
+        slot_bytes: u64,
+    ) -> Result<Vec<Self>, PmemError> {
+        (0..mmap.mmap_len)
+            .step_by(u64_to_usize(slot_bytes))
+            .map(|offset| {
+                Self::new(
+                    vm.clone(),
+                    start + offset,
+                    (mmap.mmap_len - offset).min(slot_bytes),
+                    mmap.mmap_ptr + offset,
+                    flags,
+                )
+            })
+            .collect()
+    }
+
     fn new(
         vm: Arc<KvmVm>,
         gpa: u64,
@@ -391,9 +412,9 @@ pub struct Pmem {
     pub queue_events: Vec<EventFd>,
 
     // Pmem specific fields
-    // kvm_mem_slot must be declared before mmap so that its drop function runs
+    // kvm_mem_slots must be declared before mmap so that their drop functions run
     // first before the HVA gets unmapped
-    pub kvm_mem_slot: KvmMemSlot,
+    pub kvm_mem_slots: Vec<KvmMemSlot>,
     pub guest_region: GuestPmemRegion,
     pub mmap: Arc<PmemMmap>,
     pub metrics: Arc<PmemMetrics>,
@@ -458,7 +479,12 @@ impl Pmem {
         } else {
             0
         };
-        let kvm_mem_slot = KvmMemSlot::new(vm, cs.start, cs.size, mmap.mmap_ptr, flags)?;
+        // KVM_MEM_MAX_NR_PAGES is 2^31 - 1. Keep each slot below that limit
+        // with 4 KiB host pages and preserve huge-page alignment. The guest and
+        // the memory backend still see one contiguous device. On error the Vec
+        // drops every registered slot before the backing mapping goes away.
+        const SLOT_BYTES: u64 = 4 << 40;
+        let kvm_mem_slots = KvmMemSlot::map(&vm, cs.start, &mmap, flags, SLOT_BYTES)?;
 
         let rate_limiter = config
             .rate_limiter
@@ -477,7 +503,7 @@ impl Pmem {
             rate_limiter,
             config,
             mmap,
-            kvm_mem_slot,
+            kvm_mem_slots,
         })
     }
 
@@ -743,6 +769,25 @@ mod tests {
     use crate::arch::Kvm;
     use crate::devices::virtio::queue::{VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE};
     use crate::devices::virtio::test_utils::{VirtQueue, default_interrupt, default_mem};
+
+    #[test]
+    fn partial_slot_registration_releases_the_guest_range() {
+        let vm = Arc::new(KvmVm::new(Kvm::new(vec![]).unwrap()).unwrap());
+        let start = crate::arch::FIRST_ADDR_PAST_64BITS_MMIO;
+        let mmap = PmemMmap::anonymous(10 << 20).unwrap();
+        // Use MiB instead of TiB so even a small test host can exercise the
+        // same two full slots and short tail. Fail after both full slots.
+        vm.fail_next_set_user_memory_region(3);
+        assert!(matches!(
+            KvmMemSlot::map(&vm, start, &mmap, 0, 4 << 20),
+            Err(PmemError::SetUserMemoryRegion(_))
+        ));
+        // KVM refuses an overlap if either slot survived the failure.
+        let slots = KvmMemSlot::map(&vm, start, &mmap, 0, 4 << 20).unwrap();
+        assert_eq!(slots.len(), 3);
+        drop(slots);
+        KvmMemSlot::map(&vm, start, &mmap, 0, mmap.mmap_len).unwrap();
+    }
 
     #[test]
     fn test_from_config() {

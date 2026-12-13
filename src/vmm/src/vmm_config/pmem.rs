@@ -82,7 +82,7 @@ impl PmemConfig {
         match (self.path_on_host.is_empty(), self.size_mib) {
             (false, None) => Ok(()),
             (true, Some(size_mib)) => {
-                if size_mib == 0 || size_mib % 2 != 0 {
+                if size_mib == 0 || size_mib % 2 != 0 || size_mib > u64::MAX >> 20 {
                     return Err(PmemConfigError::Size(size_mib));
                 }
                 if self.read_only || self.root_device {
@@ -165,7 +165,7 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(neither.validate(), Err(PmemConfigError::Backing)));
-        for size_mib in [0, 3] {
+        for size_mib in [0, 3, (1 << 44) + 2] {
             let odd = PmemConfig {
                 size_mib: Some(size_mib),
                 ..sized.clone()
