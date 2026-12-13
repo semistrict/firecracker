@@ -96,7 +96,7 @@ pub enum StartMicrovmError {
     CreateNetDevice(crate::devices::virtio::net::NetError),
     /// Cannot create pmem device: {0}
     CreatePmemDevice(#[from] crate::devices::virtio::pmem::device::PmemError),
-    /// Backend pmem ends at {0:#x}, beyond the guest CPU's physical address space
+    /// Backend pmem ends at {0:#x}, beyond the host or guest CPU's physical address space
     #[cfg(all(feature = "cladefs", target_arch = "x86_64"))]
     PmemAddressWidth(u64),
     /// Cannot create extent-store device: {0}
@@ -187,6 +187,47 @@ fn kvm_vcpu_count(machine_config: &MachineConfig) -> Result<u8, StartMicrovmErro
         .expect("vcpu_count validated <= MAX_SUPPORTED_KVM_VCPUS"))
 }
 
+/// Check the actual backend pmem placements against KVM and every guest CPU.
+/// On restore the snapshot supplies both the guest CPUIDs and device addresses.
+#[cfg(all(feature = "cladefs", target_arch = "x86_64"))]
+fn check_pmem_width<'a, C: crate::cpu_config::x86_64::cpuid::CpuidTrait + 'a>(
+    pmem: &HashMap<String, BackendPmem>,
+    host: &kvm_bindings::CpuId,
+    guests: impl IntoIterator<Item = &'a C>,
+) -> Result<(), StartMicrovmError> {
+    use crate::cpu_config::x86_64::cpuid::{CpuidKey, CpuidTrait};
+
+    let mut end = 0;
+    for memory in pmem.values() {
+        let range = memory.config_space;
+        let limit = range
+            .start
+            .checked_add(range.size)
+            .ok_or(StartMicrovmError::PmemAddressWidth(u64::MAX))?;
+        end = end.max(limit);
+    }
+    if end == 0 {
+        return Ok(());
+    }
+    let required = u64::BITS - (end - 1).leading_zeros();
+    let check = |cpu: &dyn CpuidTrait| {
+        let leaf = CpuidKey::leaf(0x80000008);
+        if cpu
+            .get(&leaf)
+            .is_some_and(|entry| entry.result.eax & 0xff >= required)
+        {
+            Ok(())
+        } else {
+            Err(StartMicrovmError::PmemAddressWidth(end))
+        }
+    };
+    check(host)?;
+    for guest in guests {
+        check(guest)?;
+    }
+    Ok(())
+}
+
 /// Builds and starts a microVM based on the current Firecracker VmResources configuration.
 ///
 /// The built microVM and all the created vCPUs start off in the paused state.
@@ -239,27 +280,15 @@ pub fn build_microvm_for_boot(
         uffd,
         memory_backend,
     } = allocate_guest_memory(&vm, vm_resources, seccomp_filters)?;
-    // The CPU template may expose fewer address bits than KVM supports. Check
-    // the actual placements, including any devices allocated before the disks.
     #[cfg(all(feature = "cladefs", target_arch = "x86_64"))]
-    if let Some(end) = pmem
-        .values()
-        .map(|p| p.config_space.start + p.config_space.size)
-        .max()
-    {
+    if !pmem.is_empty() {
         use crate::cpu_config::x86_64::apply_template_to_cpuid;
-        use crate::cpu_config::x86_64::cpuid::{Cpuid, CpuidKey, CpuidTrait};
+        use crate::cpu_config::x86_64::cpuid::Cpuid;
 
-        let cpuid = Cpuid::try_from(vm.kvm().supported_cpuid.clone())
-            .map_err(GuestConfigError::from)?;
+        let host = &vm.kvm().supported_cpuid;
+        let cpuid = Cpuid::try_from(host.clone()).map_err(GuestConfigError::from)?;
         let cpuid = apply_template_to_cpuid(cpuid, &cpu_template)?;
-        let bits = cpuid
-            .get(&CpuidKey::leaf(0x80000008))
-            .map(|entry| entry.result.eax & 0xff)
-            .ok_or(StartMicrovmError::PmemAddressWidth(end))?;
-        if (end - 1).ilog2() >= bits {
-            return Err(StartMicrovmError::PmemAddressWidth(end));
-        }
+        check_pmem_width(&pmem, host, [&cpuid])?;
     }
     vm.register_dram_memory_regions(dram)?;
     vm.set_uffd(uffd);
@@ -549,6 +578,12 @@ pub fn build_microvm_from_snapshot(
 
     let kvm = Kvm::new(microvm_state.kvm_state.kvm_cap_modifiers.clone())
         .map_err(StartMicrovmError::Kvm)?;
+    #[cfg(all(feature = "cladefs", target_arch = "x86_64"))]
+    check_pmem_width(
+        &vm_resources.pmem.backend,
+        &kvm.supported_cpuid,
+        microvm_state.vcpu_states.iter().map(|state| &state.cpuid),
+    )?;
     // Set up KVM VM and register memory regions.
     // Build custom CPU config if a custom template is provided.
     let mut vm = KvmVm::new(kvm).map_err(StartMicrovmError::KvmVm)?;
@@ -1190,6 +1225,81 @@ pub(crate) mod tests {
     use crate::vmm_config::vsock::{VsockBuilder, VsockDeviceConfig};
     use crate::vstate::vm::Vm;
     use crate::vstate::vm::tests::setup_vm_with_memory;
+
+    #[cfg(all(feature = "cladefs", target_arch = "x86_64"))]
+    #[test]
+    fn test_pmem_width_boundaries() {
+        use crate::devices::virtio::pmem::device::ConfigSpace;
+        use kvm_bindings::CpuId;
+
+        let cpu = |bits: u32| {
+            let mut cpuid = CpuId::new(1).unwrap();
+            let leaf = &mut cpuid.as_mut_slice()[0];
+            leaf.function = 0x80000008;
+            leaf.eax = (48 << 8) | bits;
+            cpuid
+        };
+        let narrow = cpu(42);
+        let wide = cpu(46);
+        let size = 2 << 20;
+        let limit = 1 << 42;
+        let disk = |start| BackendPmem::restore(ConfigSpace { start, size }).unwrap();
+        let mut pmem = HashMap::from([("root".into(), disk(limit - size))]);
+        check_pmem_width(&pmem, &narrow, [&narrow]).unwrap();
+        pmem.insert("data".into(), disk(limit));
+        check_pmem_width(&pmem, &wide, [&wide]).unwrap();
+        assert!(check_pmem_width(&pmem, &narrow, [&wide]).is_err());
+        assert!(check_pmem_width(&pmem, &wide, [&narrow]).is_err());
+        assert!(check_pmem_width(&pmem, &wide, [&CpuId::new(0).unwrap()]).is_err());
+        pmem.insert("data".into(), disk(u64::MAX - size + 1));
+        assert!(check_pmem_width(&pmem, &wide, [&wide]).is_err());
+    }
+
+    #[cfg(all(feature = "cladefs", target_arch = "x86_64"))]
+    #[test]
+    fn test_restore_rejects_pmem_past_a_saved_vcpu_limit() {
+        use crate::devices::virtio::pmem::device::ConfigSpace;
+        use crate::vstate::vcpu::VcpuState;
+
+        // An out-of-range device must fail before restoring any vCPU state.
+        // Give only the second vCPU a 42-bit limit. Keep the mapping small by
+        // placing it at the first unreachable address.
+        let mut snapshot = MicrovmState::default();
+        for bits in [46, 42] {
+            let mut state = VcpuState::default();
+            let leaf = &mut state.cpuid.as_mut_slice()[0];
+            leaf.function = 0x80000008;
+            leaf.eax = bits;
+            snapshot.vcpu_states.push(state);
+        }
+        let mut resources = VmResources::default();
+        resources.machine_config.vcpu_count = 2;
+        let config = ConfigSpace {
+            start: 1 << 42,
+            size: 2 << 20,
+        };
+        resources
+            .pmem
+            .backend
+            .insert("disk".into(), BackendPmem::restore(config).unwrap());
+        let result = build_microvm_from_snapshot(
+            &InstanceInfo::default(),
+            &mut EventManager::new().unwrap(),
+            snapshot,
+            vec![],
+            None,
+            None,
+            &crate::seccomp::get_empty_filters(),
+            &mut resources,
+            false,
+        );
+        assert!(matches!(
+            result,
+            Err(BuildMicrovmFromSnapshotError::CreateMicrovmAndVcpus(
+                StartMicrovmError::PmemAddressWidth(_)
+            ))
+        ));
+    }
 
     #[test]
     fn test_kvm_vcpu_count() {
