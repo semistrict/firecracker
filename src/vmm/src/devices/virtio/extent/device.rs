@@ -133,7 +133,12 @@ impl Extent {
         }
         let offer_commit_vq = match &restored_queues {
             Some(queues) => !queues.is_empty(),
-            None => config.disk && pmem_window.is_some() && memory_backend.is_some(),
+            None => {
+                config.disk
+                    && matches!(config.disk_version(), Ok(None))
+                    && pmem_window.is_some()
+                    && memory_backend.is_some()
+            }
         };
         let (queues, queue_events) = if offer_commit_vq {
             let queues =

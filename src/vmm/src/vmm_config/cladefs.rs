@@ -2,7 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The extent-store devices' configurations, which `PUT /cladefs/{id}` and a VM's configuration
-//! file's `extent` give: cladefs's `virtio_extent::Config`, which says what each field means.
+//! file's `cladefs` give: cladefs's `virtio_extent::Config`, which says what each field means.
+//! For a read-only uploaded disk version use `disk: true` and
+//! `path_on_host: "TENANT/CELL@VERSION"` (base32 IDs, decimal version).
+//! Supply a matching pmem device with `size_mib`. Its KVM slots are read-only
+//! automatically. The extent daemon holds the version until disconnect.
 
 use serde::{Deserialize, Serialize};
 

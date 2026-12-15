@@ -362,11 +362,31 @@ pub fn build_microvm_for_boot(
         pmem.iter()
             .map(|(id, memory)| (id.as_str(), &memory.config_space)),
     );
+    // The extent config owns the access mode. Apply it before registering the
+    // backend window so KVM refuses stores even if the guest ignores disk RO.
+    let pmem_configs = &vm_resources.pmem.configs;
+    #[cfg(feature = "cladefs")]
+    let pmem_configs = &pmem_configs
+        .iter()
+        .cloned()
+        .map(|mut pm| {
+            if pm.backend_served()
+                && vm_resources
+                    .cladefs
+                    .configs
+                    .iter()
+                    .any(|disk| disk.id == pm.id && matches!(disk.disk_version(), Ok(Some(_))))
+            {
+                pm.read_only = true;
+            }
+            pm
+        })
+        .collect::<Vec<_>>();
     attach_pmem_devices(
         &mut device_manager,
         &vm,
         &mut boot_cmdline,
-        &vm_resources.pmem.configs,
+        pmem_configs,
         &mut pmem,
         event_manager,
     )?;
