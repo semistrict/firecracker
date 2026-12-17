@@ -280,6 +280,8 @@ mod tests {
                 sync_snapshot_files: true,
                 #[cfg(feature = "cladefs")]
                 for_migration: false,
+                #[cfg(feature = "cladefs")]
+                post_copy: false,
             })),
             start_time_us,
         );
@@ -296,6 +298,8 @@ mod tests {
                 sync_snapshot_files: true,
                 #[cfg(feature = "cladefs")]
                 for_migration: false,
+                #[cfg(feature = "cladefs")]
+                post_copy: false,
             })),
             start_time_us,
         );

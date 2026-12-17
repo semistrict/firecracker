@@ -62,6 +62,11 @@ pub struct CreateSnapshotParams {
     #[cfg(feature = "cladefs")]
     #[serde(default)]
     pub for_migration: bool,
+    /// Capture CPU and device state only. The paused source must continue serving RAM
+    /// until the receiving host has copied it or the migration is aborted.
+    #[cfg(feature = "cladefs")]
+    #[serde(default)]
+    pub post_copy: bool,
 }
 
 /// Default value for [CreateSnapshotParams::sync_snapshot_files].

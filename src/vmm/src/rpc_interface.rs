@@ -1393,6 +1393,8 @@ mod tests {
                 sync_snapshot_files: true,
                 #[cfg(feature = "cladefs")]
                 for_migration: false,
+                #[cfg(feature = "cladefs")]
+                post_copy: false,
             },
         )));
         #[cfg(target_arch = "x86_64")]

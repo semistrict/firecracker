@@ -263,6 +263,8 @@ fn verify_create_snapshot(
         sync_snapshot_files: true,
         #[cfg(feature = "cladefs")]
         for_migration: false,
+        #[cfg(feature = "cladefs")]
+        post_copy: false,
     };
 
     controller
@@ -678,6 +680,8 @@ fn snapshot(vmm: &Arc<Mutex<Vmm>>, event_manager: &mut EventManager) -> (TempFil
                 sync_snapshot_files: true,
                 #[cfg(feature = "cladefs")]
                 for_migration: false,
+                #[cfg(feature = "cladefs")]
+                post_copy: false,
             }),
             event_manager,
         )
@@ -1138,6 +1142,8 @@ fn test_boot_snapshot_and_restore_with_mappings_memory_backend() {
                 sync_snapshot_files: true,
                 #[cfg(feature = "cladefs")]
                 for_migration: false,
+                #[cfg(feature = "cladefs")]
+                post_copy: false,
             }),
             &mut event_manager,
         )

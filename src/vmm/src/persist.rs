@@ -180,6 +180,9 @@ pub enum CreateSnapshotError {
     SnapshotBackingFile(&'static str, io::Error),
     /// A snapshot's guest memory requires `mem_file_path` (always for `Diff` snapshots), or a `Mappings` memory backend for `Full` snapshots
     MemoryTarget,
+    /// Post-copy requires a paused Mappings VM, for_migration, a Full snapshot and no mem_file_path
+    #[cfg(feature = "cladefs")]
+    PostCopyTarget,
     /// The memory backend failed to persist guest memory: {0}
     MemoryBackend(#[from] crate::memory_backend::MemoryBackendError),
 }
@@ -215,6 +218,16 @@ pub fn create_snapshot(
     vm_info: &VmInfo,
     params: &CreateSnapshotParams,
 ) -> Result<SnapshotOutcome, CreateSnapshotError> {
+    // Reject conflicting destinations before taking any device snapshots or touching files.
+    if params.post_copy
+        && (!params.for_migration
+            || params.snapshot_type != crate::vmm_config::snapshot::SnapshotType::Full
+            || params.mem_file_path.is_some()
+            || vmm.instance_info.state != crate::vmm_config::instance_info::VmState::Paused
+            || vmm.vm.as_kvm().and_then(|vm| vm.memory_backend()).is_none())
+    {
+        return Err(CreateSnapshotError::PostCopyTarget);
+    }
     // cladefs: the extent-store devices' stores first: a version of each one's cell (or migration
     // mappings without a version when `for_migration` is set), which the snapshot failing after
     // drops, as no snapshot file names it then (TASK-575).
@@ -230,6 +243,7 @@ pub fn create_snapshot(
 
 /// Writes a Microvm snapshot: its state, then its memory: to `mem_file_path` if given (`Full` or
 /// `Diff`), or through the `Mappings` memory backend when `mem_file_path` is omitted (`Full`).
+/// A post-copy request leaves guest memory and dirty tracking with the paused VM.
 fn write_snapshot(
     vmm: &mut Vmm,
     vm_info: &VmInfo,
@@ -283,6 +297,12 @@ fn write_snapshot(
             params.sync_snapshot_files,
         )?;
     } else if let Some(backend) = backend {
+        #[cfg(feature = "cladefs")]
+        if params.post_copy {
+            // No persist and no dirty bitmap reset. An abort can still take a diff
+            // against the last real snapshot. No queues need re-marking either.
+            return Ok(outcome);
+        }
         // Device state saved, the vCPUs paused: the handler persists memory as it now is.
         outcome.memory_backend = Some(backend.persist()?);
         kvm_vm.protect_unplugged_slots()?;

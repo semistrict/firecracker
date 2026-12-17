@@ -2036,6 +2036,15 @@ definitions:
           without requiring a guest filesystem freeze and without creating a cell
           version. Restoring opens the handed-over cell directly."
 
+      post_copy:
+        type: boolean
+        default: false
+        description:
+          "(cladefs) Capture CPU and device state only, leaving RAM in the paused source
+          VM for transfer. Requires for_migration, Full, a Mappings backend and no
+          mem_file_path. Keep the source paused and alive until transfer completes
+          or aborts. The state file alone cannot restore the VM."
+
   NetworkOverride:
     type: object
     description:

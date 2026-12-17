@@ -165,6 +165,8 @@ mod tests {
             sync_snapshot_files: true,
             #[cfg(feature = "cladefs")]
             for_migration: false,
+            #[cfg(feature = "cladefs")]
+            post_copy: false,
         };
         assert_eq!(
             vmm_action_from_request(parse_put_snapshot(&Body::new(body), Some("create")).unwrap()),
@@ -184,6 +186,8 @@ mod tests {
             sync_snapshot_files: false,
             #[cfg(feature = "cladefs")]
             for_migration: false,
+            #[cfg(feature = "cladefs")]
+            post_copy: false,
         };
         assert_eq!(
             vmm_action_from_request(parse_put_snapshot(&Body::new(body), Some("create")).unwrap()),
@@ -201,6 +205,8 @@ mod tests {
             sync_snapshot_files: true,
             #[cfg(feature = "cladefs")]
             for_migration: false,
+            #[cfg(feature = "cladefs")]
+            post_copy: false,
         };
         assert_eq!(
             vmm_action_from_request(parse_put_snapshot(&Body::new(body), Some("create")).unwrap()),
@@ -221,6 +227,7 @@ mod tests {
                 mem_file_path: Some(PathBuf::from("bar")),
                 sync_snapshot_files: true,
                 for_migration: true,
+                post_copy: false,
             };
             assert_eq!(
                 vmm_action_from_request(
@@ -243,6 +250,8 @@ mod tests {
                 sync_snapshot_files: true,
                 #[cfg(feature = "cladefs")]
                 for_migration: false,
+                #[cfg(feature = "cladefs")]
+                post_copy: false,
             })
         );
 
