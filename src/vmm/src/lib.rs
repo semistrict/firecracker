@@ -650,7 +650,12 @@ impl Vmm {
             .as_kvm()
             .ok_or_else(|| VmmError::NotSupportedOnVmType(self.vm.type_name()))?;
         self.device_manager.kick_virtio_devices();
-        kvm_vm.resume_vcpus()?;
+        if let Err(err) = kvm_vm.resume_vcpus() {
+            // A subset of the vCPUs may have changed state. Neither API-only
+            // dispatch nor running devices is safe until they all agree.
+            self.stop(FcExitCode::GenericError);
+            return Err(err);
+        }
         self.instance_info.state = VmState::Running;
         Ok(())
     }
@@ -661,7 +666,12 @@ impl Vmm {
             .vm
             .as_kvm()
             .ok_or_else(|| VmmError::NotSupportedOnVmType(self.vm.type_name()))?;
-        kvm_vm.pause_vcpus()?;
+        if let Err(err) = kvm_vm.pause_vcpus() {
+            // A subset of the vCPUs may have changed state. Neither API-only
+            // dispatch nor running devices is safe until they all agree.
+            self.stop(FcExitCode::GenericError);
+            return Err(err);
+        }
         self.instance_info.state = VmState::Paused;
         Ok(())
     }
