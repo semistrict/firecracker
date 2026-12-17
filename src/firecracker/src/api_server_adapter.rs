@@ -14,7 +14,7 @@ use vmm::rpc_interface::{
     RuntimeApiController, VmmAction,
 };
 use vmm::seccomp::BpfThreadMap;
-use vmm::vmm_config::instance_info::InstanceInfo;
+use vmm::vmm_config::instance_info::{InstanceInfo, VmState};
 use vmm::{EventManager, FcExitCode, Vmm};
 use vmm_sys_util::epoll::EventSet;
 use vmm_sys_util::eventfd::EventFd;
@@ -67,55 +67,50 @@ impl ApiServerAdapter {
         }));
         event_manager.add_subscriber(api_adapter.clone());
         loop {
-            event_manager
-                .run()
-                .expect("EventManager events driver fatal error");
-            api_adapter
-                .lock()
-                .expect("Poisoned lock")
-                .handle_request(event_manager);
-
-            match vmm.lock().unwrap().shutdown_exit_code() {
-                Some(FcExitCode::Ok) => break,
-                Some(exit_code) => return Err(ApiServerError::MicroVMStoppedWithError(exit_code)),
-                None => continue,
+            // Paused vCPUs alone do not freeze guest RAM. Devices can still write to
+            // virtqueues. Follow the actual state, including a paused restore and a
+            // rejected resume, before dispatching any more device events.
+            let paused = {
+                let vm = vmm.lock().unwrap();
+                match vm.shutdown_exit_code() {
+                    Some(FcExitCode::Ok) => break,
+                    Some(exit_code) => {
+                        return Err(ApiServerError::MicroVMStoppedWithError(exit_code));
+                    }
+                    None => vm.instance_info.state == VmState::Paused,
+                }
+            };
+            if !paused {
+                event_manager
+                    .run()
+                    .expect("EventManager events driver fatal error");
+            }
+            let mut adapter = api_adapter.lock().expect("Poisoned lock");
+            if paused {
+                let req = adapter
+                    .from_api
+                    .recv()
+                    .expect("Error receiving API request.");
+                // As in preboot, consume the matching semaphore notification ourselves.
+                adapter
+                    .api_event_fd
+                    .read()
+                    .expect("Failed to read API event");
+                adapter.handle_request(*req, event_manager);
+            } else if let Some(req) = adapter.request.take() {
+                adapter.handle_request(*req, event_manager);
             }
         }
         Ok(())
     }
 
-    fn _handle_request(&mut self, req_action: VmmAction, event_manager: &mut EventManager) {
+    fn handle_request(&mut self, req_action: VmmAction, event_manager: &mut EventManager) {
         let response = self.controller.handle_request(req_action, event_manager);
         // Send back the result.
         self.to_api
             .send(Box::new(response))
             .map_err(|_| ())
             .expect("one-shot channel closed");
-    }
-
-    fn handle_request(&mut self, event_manager: &mut EventManager) {
-        if let Some(api_request) = self.request.take() {
-            let request_is_pause = *api_request == VmmAction::Pause;
-            self._handle_request(*api_request, event_manager);
-
-            // If the latest req is a pause request, temporarily switch to a mode where we
-            // do blocking `recv`s on the `from_api` receiver in a loop, until we get
-            // unpaused. The device emulation is implicitly paused since we do not
-            // relinquish control to the event manager because we're not returning from
-            // `process`.
-            if request_is_pause {
-                // This loop only attempts to process API requests, so things like the
-                // metric flush timerfd handling are frozen as well.
-                loop {
-                    let req = self.from_api.recv().expect("Error receiving API request.");
-                    let req_is_resume = *req == VmmAction::Resume;
-                    self._handle_request(*req, event_manager);
-                    if req_is_resume {
-                        break;
-                    }
-                }
-            }
-        }
     }
 }
 impl MutEventSubscriber for ApiServerAdapter {
