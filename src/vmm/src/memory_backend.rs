@@ -305,6 +305,8 @@ pub enum MemoryBackendError {
     Unexpected(FromHandler),
     /// The memory backend went away
     Gone,
+    /// The memory backend refused to save guest RAM: {0}
+    SaveRefused(String),
     /// The memory backend's map is refused: {0}
     Refused(String),
     /// Applying the memory backend's map failed part-way: {0}
@@ -503,7 +505,13 @@ impl MemoryBackend {
                 .map_err(|_| MemoryBackendError::Gone)
         });
         *self.persisting.lock().expect("Poisoned lock") = false;
-        result
+        // A reply acknowledges receipt. Only a successful save establishes
+        // a new base for Diff and permits clearing the dirty bitmaps.
+        let saved = result?;
+        if let Some(error) = saved.get("error") {
+            return Err(MemoryBackendError::SaveRefused(error.to_string()));
+        }
+        Ok(saved)
     }
 
     fn send(&self, message: &ToHandler) -> Result<(), MemoryBackendError> {
