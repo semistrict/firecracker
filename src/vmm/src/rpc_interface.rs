@@ -1501,6 +1501,7 @@ mod tests {
                     backend_path: PathBuf::new(),
                 },
                 track_dirty_pages: false,
+                disable_pause_exits: false,
                 resume_vm: false,
                 network_overrides: vec![],
                 vsock_override: None,

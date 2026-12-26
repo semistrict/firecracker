@@ -110,6 +110,7 @@ fn parse_put_snapshot_load(body: &Body) -> Result<ParsedRequest, RequestError> {
         #[allow(deprecated)]
         track_dirty_pages: snapshot_config.enable_diff_snapshots
             || snapshot_config.track_dirty_pages,
+        disable_pause_exits: snapshot_config.disable_pause_exits,
         resume_vm: snapshot_config.resume_vm,
         network_overrides: snapshot_config.network_overrides,
         vsock_override: snapshot_config.vsock_override,
@@ -276,6 +277,7 @@ mod tests {
                 backend_type: MemBackendType::File,
             },
             track_dirty_pages: false,
+            disable_pause_exits: false,
             resume_vm: false,
             network_overrides: vec![],
             vsock_override: None,
@@ -303,7 +305,8 @@ mod tests {
                 "backend_path": "bar",
                 "backend_type": "File"
             },
-            "track_dirty_pages": true
+            "track_dirty_pages": true,
+            "disable_pause_exits": true
         }"#;
         let expected_config = LoadSnapshotParams {
             snapshot_path: PathBuf::from("foo"),
@@ -312,6 +315,7 @@ mod tests {
                 backend_type: MemBackendType::File,
             },
             track_dirty_pages: true,
+            disable_pause_exits: true,
             resume_vm: false,
             network_overrides: vec![],
             vsock_override: None,
@@ -349,6 +353,7 @@ mod tests {
                 backend_type: MemBackendType::Uffd,
             },
             track_dirty_pages: false,
+            disable_pause_exits: false,
             resume_vm: true,
             network_overrides: vec![],
             vsock_override: None,
@@ -397,6 +402,7 @@ mod tests {
                 backend_type: MemBackendType::Uffd,
             },
             track_dirty_pages: false,
+            disable_pause_exits: false,
             resume_vm: true,
             network_overrides: vec![NetworkOverride {
                 iface_id: String::from("eth0"),
@@ -436,6 +442,7 @@ mod tests {
                 backend_type: MemBackendType::File,
             },
             track_dirty_pages: false,
+            disable_pause_exits: false,
             resume_vm: true,
             network_overrides: vec![],
             vsock_override: None,

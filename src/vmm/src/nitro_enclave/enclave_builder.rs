@@ -181,6 +181,7 @@ fn validate_supported_features(machine_config: &MachineConfig) -> Result<(), Enc
         smt,
         cpu_template,
         track_dirty_pages,
+        disable_pause_exits,
         huge_pages,
         #[cfg(feature = "gdb")]
         gdb_socket_path,
@@ -195,6 +196,7 @@ fn validate_supported_features(machine_config: &MachineConfig) -> Result<(), Enc
         (*smt, "smt"),
         (cpu_template.is_some(), "cpu_template"),
         (*track_dirty_pages, "track_dirty_pages"),
+        (*disable_pause_exits, "disable_pause_exits"),
         (*huge_pages != HugePageConfig::None, "huge_pages"),
     ] {
         if present {
@@ -687,6 +689,13 @@ mod tests {
                 "track_dirty_pages",
                 MachineConfig {
                     track_dirty_pages: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "disable_pause_exits",
+                MachineConfig {
+                    disable_pause_exits: true,
                     ..Default::default()
                 },
             ),

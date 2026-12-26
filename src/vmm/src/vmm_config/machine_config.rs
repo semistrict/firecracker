@@ -24,6 +24,9 @@ pub enum MachineConfigError {
     /// Enabling simultaneous multithreading is not supported on aarch64.
     #[cfg(target_arch = "aarch64")]
     SmtNotSupported,
+    /// Disabling the exits at PAUSE is not supported on aarch64, which has none.
+    #[cfg(target_arch = "aarch64")]
+    DisablePauseExitsNotSupported,
     /// Could not determine host kernel version when checking hugetlbfs compatibility
     KernelVersion,
 }
@@ -122,6 +125,13 @@ pub struct MachineConfig {
     /// Enables or disables dirty page tracking. Enabling allows incremental snapshots.
     #[serde(default)]
     pub track_dirty_pages: bool,
+    /// [x86_64 only] Stops KVM from exiting at the guest's `PAUSE`s, and so from tuning how many
+    /// pass without an exit. On AMD, Linux before 7.1 tunes that in whichever VMCB is loaded, so
+    /// that a nested guest whose hypervisor asked for an exit at each `PAUSE` misses some. The cost
+    /// is that KVM no longer runs another vCPU where one spins on a lock whose holder is not
+    /// running.
+    #[serde(default)]
+    pub disable_pause_exits: bool,
     /// Configures what page size Firecracker should use to back guest memory.
     #[serde(default)]
     pub huge_pages: HugePageConfig,
@@ -166,6 +176,7 @@ impl Default for MachineConfig {
             smt: false,
             cpu_template: None,
             track_dirty_pages: false,
+            disable_pause_exits: false,
             huge_pages: HugePageConfig::None,
             #[cfg(feature = "gdb")]
             gdb_socket_path: None,
@@ -197,6 +208,9 @@ pub struct MachineConfigUpdate {
     /// Enables or disables dirty page tracking. Enabling allows incremental snapshots.
     #[serde(default)]
     pub track_dirty_pages: Option<bool>,
+    /// [x86_64 only] Stops KVM from exiting at the guest's `PAUSE`s.
+    #[serde(default)]
+    pub disable_pause_exits: Option<bool>,
     /// Configures what page size Firecracker should use to back guest memory.
     #[serde(default)]
     pub huge_pages: Option<HugePageConfig>,
@@ -223,6 +237,7 @@ impl From<MachineConfig> for MachineConfigUpdate {
             smt: Some(cfg.smt),
             cpu_template: cfg.static_template(),
             track_dirty_pages: Some(cfg.track_dirty_pages),
+            disable_pause_exits: Some(cfg.disable_pause_exits),
             huge_pages: Some(cfg.huge_pages),
             #[cfg(feature = "gdb")]
             gdb_socket_path: cfg.gdb_socket_path,
@@ -261,6 +276,15 @@ impl MachineConfig {
             return Err(MachineConfigError::SmtNotSupported);
         }
 
+        let disable_pause_exits = update
+            .disable_pause_exits
+            .unwrap_or(self.disable_pause_exits);
+
+        #[cfg(target_arch = "aarch64")]
+        if disable_pause_exits {
+            return Err(MachineConfigError::DisablePauseExitsNotSupported);
+        }
+
         if vcpu_count == 0 {
             return Err(MachineConfigError::InvalidVcpuCount);
         }
@@ -290,6 +314,7 @@ impl MachineConfig {
             smt,
             cpu_template,
             track_dirty_pages: update.track_dirty_pages.unwrap_or(self.track_dirty_pages),
+            disable_pause_exits,
             huge_pages: page_config,
             #[cfg(feature = "gdb")]
             gdb_socket_path: update.gdb_socket_path.clone(),

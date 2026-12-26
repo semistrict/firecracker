@@ -308,6 +308,7 @@ fn verify_load_snapshot(
     snapshot_file: TempFile,
     memory_file: TempFile,
     huge_pages: SnapshotLoadHugePageConfig,
+    disable_pause_exits: bool,
 ) {
     let expected_huge_pages = huge_pages.resolve(HugePageConfig::None);
     let mut event_manager = EventManager::new().unwrap();
@@ -329,6 +330,7 @@ fn verify_load_snapshot(
                 backend_type: MemBackendType::File,
             },
             track_dirty_pages: false,
+            disable_pause_exits,
             resume_vm: true,
             network_overrides: vec![],
             vsock_override: None,
@@ -346,6 +348,7 @@ fn verify_load_snapshot(
         let vmm = vmm.lock().unwrap();
         assert_eq!(vmm.instance_info.state, VmState::Running);
         assert_eq!(vmm.machine_config.huge_pages, expected_huge_pages);
+        assert_eq!(vmm.machine_config.disable_pause_exits, disable_pause_exits);
     }
     vmm.lock().unwrap().stop(FcExitCode::Ok);
 }
@@ -366,6 +369,7 @@ fn test_create_and_load_snapshot() {
                     snapshot_file,
                     memory_file,
                     SnapshotLoadHugePageConfig::Snapshot,
+                    false,
                 );
             }
         }
@@ -380,6 +384,21 @@ fn test_load_snapshot_huge_pages_override() {
         snapshot_file,
         memory_file,
         SnapshotLoadHugePageConfig::Transparent,
+        false,
+    );
+}
+
+/// KVM takes it only before the first vCPU, which a restore makes too.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn test_load_snapshot_without_pause_exits() {
+    let (snapshot_file, memory_file) = verify_create_snapshot(false, false, false);
+
+    verify_load_snapshot(
+        snapshot_file,
+        memory_file,
+        SnapshotLoadHugePageConfig::Snapshot,
+        true,
     );
 }
 
@@ -404,6 +423,7 @@ fn test_load_snapshot_rejects_hugetlbfs_with_file_backend() {
                 backend_type: MemBackendType::File,
             },
             track_dirty_pages: false,
+            disable_pause_exits: false,
             resume_vm: false,
             network_overrides: vec![],
             vsock_override: None,
@@ -482,6 +502,7 @@ fn verify_load_snap_disallowed_after_boot_resources(res: VmmAction, res_name: &s
             backend_type: MemBackendType::File,
         },
         track_dirty_pages: false,
+        disable_pause_exits: false,
         resume_vm: false,
         network_overrides: vec![],
         vsock_override: None,
@@ -708,6 +729,7 @@ fn restore_with_uffd(snapshot_file: &TempFile, socket: &Path) -> Arc<Mutex<Vmm>>
                 backend_type: MemBackendType::Uffd,
             },
             track_dirty_pages: false,
+            disable_pause_exits: false,
             resume_vm: true,
             network_overrides: vec![],
             vsock_override: None,
@@ -1186,6 +1208,7 @@ fn test_boot_snapshot_and_restore_with_mappings_memory_backend() {
                 backend_type: MemBackendType::Mappings,
             },
             track_dirty_pages: false,
+            disable_pause_exits: false,
             resume_vm: false,
             network_overrides: vec![],
             vsock_override: None,

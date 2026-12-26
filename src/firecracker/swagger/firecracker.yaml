@@ -1802,6 +1802,13 @@ definitions:
           the microVM state, only the memory dirtied since a previous snapshot. Full snapshots
           each contain a full copy of the guest memory.
         default: false
+      disable_pause_exits:
+        type: boolean
+        description:
+          Stop KVM from exiting at the guest's PAUSE instructions, which it otherwise tunes on AMD
+          in a nested guest too (Linux before 7.1). KVM then no longer runs another vCPU where one
+          spins on a lock whose holder is not running. Can be enabled only on x86_64.
+        default: false
       vcpu_count:
         type: integer
         minimum: 1
@@ -2091,6 +2098,12 @@ definitions:
         type: boolean
         description:
           Enable dirty page tracking to improve space efficiency of diff snapshots
+      disable_pause_exits:
+        type: boolean
+        description:
+          Stop KVM from exiting at the guest's PAUSE instructions, as the machine configuration's
+          field does for a microVM that boots. The snapshot does not hold it. Can be enabled only
+          on x86_64.
       mem_file_path:
         type: string
         description:

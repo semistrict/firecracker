@@ -1536,6 +1536,7 @@ mod tests {
             #[cfg(target_arch = "aarch64")]
             cpu_template: Some(StaticCpuTemplate::V1N1),
             track_dirty_pages: Some(false),
+            disable_pause_exits: Some(false),
             huge_pages: Some(HugePageConfig::None),
             #[cfg(feature = "gdb")]
             gdb_socket_path: None,
@@ -1581,6 +1582,20 @@ mod tests {
         #[cfg(target_arch = "x86_64")]
         vm_resources.update_machine_config(&aux_vm_config).unwrap();
         aux_vm_config.smt = Some(false);
+
+        // Only x86_64 has exits at PAUSE to disable.
+        aux_vm_config.disable_pause_exits = Some(true);
+        #[cfg(target_arch = "aarch64")]
+        assert_eq!(
+            vm_resources.update_machine_config(&aux_vm_config),
+            Err(MachineConfigError::DisablePauseExitsNotSupported)
+        );
+        #[cfg(target_arch = "x86_64")]
+        {
+            vm_resources.update_machine_config(&aux_vm_config).unwrap();
+            assert!(vm_resources.machine_config.disable_pause_exits);
+        }
+        aux_vm_config.disable_pause_exits = Some(false);
 
         // Invalid mem_size_mib.
         aux_vm_config.mem_size_mib = Some(0);

@@ -6,8 +6,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use kvm_bindings::{
-    KVM_CLOCK_REALTIME, KVM_IRQCHIP_IOAPIC, KVM_IRQCHIP_PIC_MASTER, KVM_IRQCHIP_PIC_SLAVE,
-    KVM_PIT_SPEAKER_DUMMY, MsrList, kvm_clock_data, kvm_irqchip, kvm_pit_config, kvm_pit_state2,
+    KVM_CAP_X86_DISABLE_EXITS, KVM_CLOCK_REALTIME, KVM_IRQCHIP_IOAPIC, KVM_IRQCHIP_PIC_MASTER,
+    KVM_IRQCHIP_PIC_SLAVE, KVM_PIT_SPEAKER_DUMMY, KVM_X86_DISABLE_EXITS_PAUSE, MsrList,
+    kvm_clock_data, kvm_enable_cap, kvm_irqchip, kvm_pit_config, kvm_pit_state2,
 };
 use kvm_ioctls::Cap;
 use serde::{Deserialize, Serialize};
@@ -51,6 +52,10 @@ pub enum KvmVmError {
     GetMsrsToSave(MsrError),
     /// Failed during KVM_SET_TSS_ADDRESS: {0}
     SetTssAddress(kvm_ioctls::Error),
+    /// This host's KVM can not disable the exits at PAUSE.
+    PauseExitsNotSupported,
+    /// Failed to disable the exits at PAUSE: {0}
+    DisablePauseExits(kvm_ioctls::Error),
     /// Failed to restore resource allocator: {0}
     ResourceAllocator(#[from] vm_allocator::Error),
 }
@@ -129,6 +134,27 @@ impl KvmVm {
             clock_realtime_supported,
             pio_bus,
         })
+    }
+
+    /// Stops KVM from exiting at the guest's `PAUSE`s
+    /// ([`MachineConfig::disable_pause_exits`](crate::vmm_config::machine_config::MachineConfig)).
+    /// KVM refuses it once the VM has a vCPU.
+    pub fn disable_pause_exits(&self) -> Result<(), KvmVmError> {
+        let offered = self
+            .fd()
+            .check_extension_raw(KVM_CAP_X86_DISABLE_EXITS.into());
+        // A negative value is an error of the ioctl, which offers nothing.
+        if offered < 0 || offered.cast_unsigned() & KVM_X86_DISABLE_EXITS_PAUSE == 0 {
+            return Err(KvmVmError::PauseExitsNotSupported);
+        }
+        let cap = kvm_enable_cap {
+            cap: KVM_CAP_X86_DISABLE_EXITS,
+            args: [KVM_X86_DISABLE_EXITS_PAUSE.into(), 0, 0, 0],
+            ..Default::default()
+        };
+        self.fd()
+            .enable_cap(&cap)
+            .map_err(KvmVmError::DisablePauseExits)
     }
 
     /// Pre-vCPU creation setup.
@@ -421,6 +447,22 @@ mod tests {
         vm.setup_irqchip().unwrap();
 
         vm.restore_state(&vm_state, false).unwrap();
+    }
+
+    #[test]
+    fn test_disable_pause_exits_before_vcpus_only() {
+        let mut vm = setup_vm();
+        vm.disable_pause_exits().unwrap();
+        vm.create_vcpus(2).unwrap();
+
+        let mut vm = setup_vm();
+        vm.create_vcpus(1).unwrap();
+        assert_eq!(
+            vm.disable_pause_exits(),
+            Err(KvmVmError::DisablePauseExits(kvm_ioctls::Error::new(
+                libc::EINVAL
+            )))
+        );
     }
 
     #[cfg(target_arch = "x86_64")]

@@ -17,8 +17,6 @@ use utils::time::TimestampUs;
 use vm_allocator::AllocPolicy;
 use vm_memory::GuestAddress;
 
-#[cfg(target_arch = "aarch64")]
-use crate::Vcpu;
 use crate::arch::{ConfigurationError, configure_system_for_boot, load_kernel};
 #[cfg(target_arch = "aarch64")]
 use crate::construct_kvm_mpidrs;
@@ -70,7 +68,7 @@ use crate::vstate::memory::GuestRegionMmap;
 use crate::vstate::resources::ResourceAllocator;
 use crate::vstate::vcpu::VcpuError;
 use crate::vstate::vm::{KvmVm, MAX_SUPPORTED_KVM_VCPUS, Vm, VmError};
-use crate::{EventManager, Vmm, VmmError};
+use crate::{EventManager, Vcpu, Vmm, VmmError};
 
 /// Errors associated with starting the instance.
 #[derive(Debug, thiserror::Error, displaydoc::Display)]
@@ -228,6 +226,23 @@ fn check_pmem_width<'a, C: crate::cpu_config::x86_64::cpuid::CpuidTrait + 'a>(
     Ok(())
 }
 
+/// Creates the KVM VM of a microVM that boots or is restored, and its vCPUs, with what
+/// `machine_config` asks of KVM that it takes only before the first vCPU.
+fn create_kvm_vm(
+    kvm: Kvm,
+    #[cfg_attr(target_arch = "aarch64", allow(unused_variables))] machine_config: &MachineConfig,
+    vcpu_count: u8,
+) -> Result<(KvmVm, Vec<Vcpu>), VmError> {
+    let mut vm = KvmVm::new(kvm)?;
+    // `MachineConfig::update` refuses it on aarch64.
+    #[cfg(target_arch = "x86_64")]
+    if machine_config.disable_pause_exits {
+        vm.disable_pause_exits()?;
+    }
+    let vcpus = vm.create_vcpus(vcpu_count)?;
+    Ok((vm, vcpus))
+}
+
 /// Builds and starts a microVM based on the current Firecracker VmResources configuration.
 ///
 /// The built microVM and all the created vCPUs start off in the paused state.
@@ -269,8 +284,7 @@ pub fn build_microvm_for_boot(
     let kvm = Kvm::new(cpu_template.kvm_capabilities.clone())?;
     // Set up KVM VM and register memory regions.
     // Build custom CPU config if a custom template is provided.
-    let mut vm = KvmVm::new(kvm)?;
-    let mut vcpus = vm.create_vcpus(vcpu_count)?;
+    let (mut vm, mut vcpus) = create_kvm_vm(kvm, &vm_resources.machine_config, vcpu_count)?;
     // Allocate memory as soon as possible to make hotpluggable memory available to all consumers,
     // before they clone the GuestMemoryMmap object
     let BootMemory {
@@ -606,10 +620,7 @@ pub fn build_microvm_from_snapshot(
     )?;
     // Set up KVM VM and register memory regions.
     // Build custom CPU config if a custom template is provided.
-    let mut vm = KvmVm::new(kvm).map_err(StartMicrovmError::KvmVm)?;
-
-    let mut vcpus = vm
-        .create_vcpus(vcpu_count)
+    let (mut vm, mut vcpus) = create_kvm_vm(kvm, &vm_resources.machine_config, vcpu_count)
         .map_err(StartMicrovmError::KvmVm)?;
 
     vm.restore_memory_regions(guest_memory, &microvm_state.vm_state.memory)

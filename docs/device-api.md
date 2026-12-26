@@ -63,6 +63,7 @@ specification:
 |                           | socket              |    O     |       O        |      O       |      **R**       |     O      |      O       |     O      |      O      |     O      |
 | `InstanceActionInfo`      | action_type         |    O     |       O        |      O       |        O         |     O      |      O       |     O      |      O      |     O      |
 | `LoadSnapshotParams`      | track_dirty_pages   |    O     |       O        |      O       |        O         |     O      |      O       |     O      |      O      |     O      |
+|                           | disable_pause_exits |    O     |       O        |      O       |        O         |     O      |      O       |     O      |      O      |     O      |
 |                           | mem_file_path       |    O     |       O        |      O       |        O         |     O      |      O       |     O      |      O      |     O      |
 |                           | mem_backend         |    O     |       O        |      O       |        O         |     O      |      O       |     O      |      O      |     O      |
 |                           | snapshot_path       |    O     |       O        |      O       |        O         |     O      |      O       |     O      |      O      |     O      |
@@ -75,6 +76,7 @@ specification:
 |                           | smt                 |    O     |       O        |      O       |        O         |     O      |      O       |     O      |      O      |     O      |
 |                           | mem_size_mib        |    O     |       O        |      O       |        O         |     O      |      O       |     O      |      O      |     O      |
 |                           | track_dirty_pages   |    O     |       O        |      O       |        O         |     O      |      O       |     O      |      O      |     O      |
+|                           | disable_pause_exits |    O     |       O        |      O       |        O         |     O      |      O       |     O      |      O      |     O      |
 |                           | vcpu_count          |    O     |       O        |      O       |        O         |     O      |      O       |     O      |      O      |     O      |
 | `Metrics`                 | metrics_path        |    O     |       O        |      O       |        O         |     O      |      O       |     O      |      O      |     O      |
 | `MmdsConfig`              | network_interfaces  |    O     |       O        |      O       |        O         |   **R**    |      O       |     O      |      O      |     O      |
@@ -131,24 +133,25 @@ All output schema fields can be found in the [Swagger](https://swagger.io)
 specification:
 [firecracker.yaml](./../src/firecracker/swagger/firecracker.yaml).
 
-| Schema                 | Property           | keyboard | serial console | virtio-block | vhost-user-block | virtio-net | virtio-vsock | virtio-mem |
-| ---------------------- | ------------------ | :------: | :------------: | :----------: | :--------------: | :--------: | :----------: | :--------: |
-| `Error`                | fault_message      |    O     |       O        |      O       |        O         |     O      |      O       |     O      |
-| `InstanceInfo`         | app_name           |    O     |       O        |      O       |        O         |     O      |      O       |     O      |
-|                        | id                 |    O     |       O        |      O       |        O         |     O      |      O       |     O      |
-|                        | state              |    O     |       O        |      O       |        O         |     O      |      O       |     O      |
-|                        | vmm_version        |    O     |       O        |      O       |        O         |     O      |      O       |     O      |
-| `MachineConfiguration` | cpu_template       |    O     |       O        |      O       |        O         |     O      |      O       |     O      |
-|                        | smt                |    O     |       O        |      O       |        O         |     O      |      O       |     O      |
-|                        | mem_size_mib       |    O     |       O        |      O       |        O         |     O      |      O       |     O      |
-|                        | track_dirty_pages  |    O     |       O        |      O       |        O         |     O      |      O       |     O      |
-|                        | vcpu_count         |    O     |       O        |      O       |        O         |     O      |      O       |     O      |
-|                        | vmm_version        |    O     |       O        |      O       |        O         |     O      |      O       |     O      |
-| `MemoryHotplugStatus ` | total_size_mib     |    O     |       O        |      O       |        O         |     O      |      O       |   **R**    |
-|                        | slot_size_mib      |    O     |       O        |      O       |        O         |     O      |      O       |   **R**    |
-|                        | block_size_mib     |    O     |       O        |      O       |        O         |     O      |      O       |   **R**    |
-|                        | plugged_size_mib   |    O     |       O        |      O       |        O         |     O      |      O       |   **R**    |
-|                        | requested_size_mib |    O     |       O        |      O       |        O         |     O      |      O       |   **R**    |
+| Schema                 | Property            | keyboard | serial console | virtio-block | vhost-user-block | virtio-net | virtio-vsock | virtio-mem |
+| ---------------------- | ------------------- | :------: | :------------: | :----------: | :--------------: | :--------: | :----------: | :--------: |
+| `Error`                | fault_message       |    O     |       O        |      O       |        O         |     O      |      O       |     O      |
+| `InstanceInfo`         | app_name            |    O     |       O        |      O       |        O         |     O      |      O       |     O      |
+|                        | id                  |    O     |       O        |      O       |        O         |     O      |      O       |     O      |
+|                        | state               |    O     |       O        |      O       |        O         |     O      |      O       |     O      |
+|                        | vmm_version         |    O     |       O        |      O       |        O         |     O      |      O       |     O      |
+| `MachineConfiguration` | cpu_template        |    O     |       O        |      O       |        O         |     O      |      O       |     O      |
+|                        | smt                 |    O     |       O        |      O       |        O         |     O      |      O       |     O      |
+|                        | mem_size_mib        |    O     |       O        |      O       |        O         |     O      |      O       |     O      |
+|                        | track_dirty_pages   |    O     |       O        |      O       |        O         |     O      |      O       |     O      |
+|                        | disable_pause_exits |    O     |       O        |      O       |        O         |     O      |      O       |     O      |
+|                        | vcpu_count          |    O     |       O        |      O       |        O         |     O      |      O       |     O      |
+|                        | vmm_version         |    O     |       O        |      O       |        O         |     O      |      O       |     O      |
+| `MemoryHotplugStatus ` | total_size_mib      |    O     |       O        |      O       |        O         |     O      |      O       |   **R**    |
+|                        | slot_size_mib       |    O     |       O        |      O       |        O         |     O      |      O       |   **R**    |
+|                        | block_size_mib      |    O     |       O        |      O       |        O         |     O      |      O       |   **R**    |
+|                        | plugged_size_mib    |    O     |       O        |      O       |        O         |     O      |      O       |   **R**    |
+|                        | requested_size_mib  |    O     |       O        |      O       |        O         |     O      |      O       |   **R**    |
 
 ## Instance Actions
 

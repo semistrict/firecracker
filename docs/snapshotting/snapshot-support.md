@@ -510,7 +510,8 @@ to the new Firecracker process as they were to the original one.
 *Notes*: The `track_dirty_pages` configuration is not saved when creating a
 snapshot, so you need to explicitly set `track_dirty_pages` again when sending
 the `LoadSnapshot` command if you want to be able to do dirty page tracking
-based diff snapshots from a loaded microVM.
+based diff snapshots from a loaded microVM. `disable_pause_exits` is not saved
+either: set it again to load a microVM without exits at its `PAUSE`s.
 
 It is also worth knowing, a microVM that is restored from snapshot will be
 resumed with the guest OS wall-clock continuing from the moment of the snapshot

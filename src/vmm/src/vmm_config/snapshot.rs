@@ -161,6 +161,9 @@ pub struct LoadSnapshotParams {
     /// Whether KVM dirty page tracking should be enabled, to space optimization
     /// of differential snapshots.
     pub track_dirty_pages: bool,
+    /// [x86_64 only] Stops KVM from exiting at the guest's `PAUSE`s, as the machine
+    /// configuration's does for a VM that boots. The snapshot does not hold it.
+    pub disable_pause_exits: bool,
     /// When set to true, the vm is also resumed if the snapshot load
     /// is successful.
     pub resume_vm: bool,
@@ -203,6 +206,9 @@ pub struct LoadSnapshotConfig {
     /// Whether KVM dirty page tracking should be enabled.
     #[serde(default)]
     pub track_dirty_pages: bool,
+    /// [x86_64 only] Stops KVM from exiting at the guest's `PAUSE`s.
+    #[serde(default)]
+    pub disable_pause_exits: bool,
     /// Whether or not to resume the vm post snapshot load.
     #[serde(default)]
     pub resume_vm: bool,
